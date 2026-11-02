@@ -48,6 +48,7 @@
 #include "protocols/hash2_protocol.h"
 #include "protocols/load_file2_protocol.h"
 #include "protocols/loaded_image_protocol.h"
+#include "protocols/memory_attribute_protocol.h"
 #include "protocols/random_number_generator_protocol.h"
 #include "protocols/riscv_efi_boot_protocol.h"
 #include "protocols/service_binding_protocol.h"

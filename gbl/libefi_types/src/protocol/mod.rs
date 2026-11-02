@@ -92,6 +92,7 @@ pub mod gbl_efi_boot_memory;
 pub mod gbl_efi_fastboot;
 pub mod gbl_efi_fastboot_transport;
 pub mod load_file2;
+pub mod memory_attribute;
 
 use crate::{
     status::{EfiError, EfiResult},
@@ -164,6 +165,20 @@ impl<C: 'static + Identified> Client<C> {
         self.0
     }
 }
+
+/// Invokes a nullable UEFI C protocol method and converts its `EfiStatus` into [`EfiResult<()>`].
+///
+/// Returns `Err(EfiError::NotFound)` if `$method` is `None`. Callers must invoke this macro inside
+/// an `unsafe` block and uphold the underlying C function's safety requirements.
+macro_rules! efi_call {
+    ($method:expr $(, $x:expr)* $(,)?) => {
+        match $method {
+            None => Err($crate::status::EfiError::NotFound),
+            Some(f) => $crate::status::EfiResult::from(f($($x,)*)),
+        }
+    };
+}
+pub(crate) use efi_call;
 
 /// A UEFI protocol provider.
 ///

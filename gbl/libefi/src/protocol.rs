@@ -39,6 +39,7 @@ pub mod gbl_efi_fastboot_transport;
 pub mod gbl_efi_os_configuration;
 pub mod load_file2;
 pub mod loaded_image;
+pub mod memory_attribute;
 pub mod random_number_generator;
 pub mod riscv;
 pub mod simple_network;
@@ -242,6 +243,14 @@ pub trait ProtocolInfo {
     const METRICS_TAG: Option<&'static str> = None;
 }
 
+/// Consumer metadata for [`Client`]-backed protocols in GBL.
+pub trait ClientInfo {
+    /// Whether the protocol is mandatory or optional when opened via [`Client`].
+    const REQUIREMENT: Requirement = Requirement::Mandatory;
+    /// An optional tag to identify this protocol in metrics.
+    const METRICS_TAG: Option<&'static str> = None;
+}
+
 /// Temporary trait to abstract over protocols using [ProtocolInfo] vs [Client].
 /// Once we use [Client] everywhere this can go away.
 ///
@@ -286,11 +295,12 @@ impl<T: ProtocolInfo> ProtocolImpl for T {
 }
 
 /// For [Client], the implementation is a [Client] itself.
-impl<T: Identified + MaybeVersioned> ProtocolImpl for Client<T> {
+impl<T: Identified + MaybeVersioned + ClientInfo> ProtocolImpl for Client<T> {
     type CInterface = T;
     type ImplType = Self;
     const GUID: EfiGuid = T::GUID;
-    const METRICS_TAG: Option<&'static str> = None;
+    const REQUIREMENT: Requirement = T::REQUIREMENT;
+    const METRICS_TAG: Option<&'static str> = T::METRICS_TAG;
 
     unsafe fn new_impl(c_interface: NonNull<Self::CInterface>) -> Self::ImplType {
         // SAFETY: by function safety,
@@ -508,7 +518,7 @@ impl<'a, T: ProtocolInfo> Protocol<'a, T> {
 
 /// Protocol<T> with a [Client] implementation can deref to [Client] to call
 /// its protocol APIs.
-impl<'a, T: Identified + MaybeVersioned> Deref for Protocol<'a, Client<T>> {
+impl<'a, T: Identified + MaybeVersioned + ClientInfo> Deref for Protocol<'a, Client<T>> {
     type Target = Client<T>;
 
     fn deref(&self) -> &Self::Target {
@@ -518,7 +528,7 @@ impl<'a, T: Identified + MaybeVersioned> Deref for Protocol<'a, Client<T>> {
 
 /// Protocol<T> with a [Client] implementation can deref to [Client] to call
 /// its protocol APIs.
-impl<'a, T: Identified + MaybeVersioned> DerefMut for Protocol<'a, Client<T>> {
+impl<'a, T: Identified + MaybeVersioned + ClientInfo> DerefMut for Protocol<'a, Client<T>> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.interface
     }
