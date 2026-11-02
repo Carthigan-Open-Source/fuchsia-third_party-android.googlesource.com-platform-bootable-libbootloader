@@ -14,8 +14,12 @@
 
 //! Linux kernel image header attribute parsing for GBL Android boot.
 
+#[allow(unused_imports)]
+use crate::constants::{KERNEL_ALIGNMENT, PAGE_SIZE};
 use gbl_decompress::decompress_or_copy;
 use liberror::Error;
+#[cfg(any(feature = "efi_boot_stub", test))]
+use libutils::InfallibleCast;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const MISSED_IMAGE_SIZE_ERROR_MSG: &str = "Cannot boot kernel: image_size is unspecified or zero";
@@ -36,7 +40,10 @@ impl<'a> LoadedKernel<'a> {
     /// the kernel buffer spanning `..attrs.reserved_size`.
     pub(crate) fn new(buffer: &'a mut [u8], raw_size: usize) -> Result<Self, Error> {
         let raw = buffer.get(..raw_size).ok_or(Error::BufferTooSmall(Some(raw_size)))?;
-        Self::from_attrs(buffer, parse_kernel_attributes(raw)?)
+        let attrs = parse_kernel_attributes(raw)?;
+        #[cfg(feature = "efi_boot_stub")]
+        let attrs = apply_pe_attributes(attrs, buffer, raw_size)?;
+        Self::from_attrs(buffer, attrs)
     }
 
     /// Validates `buffer` spans `attrs.reserved_size` and wraps the kernel region.
@@ -96,6 +103,30 @@ pub(crate) struct KernelAttributes {
     pub(crate) page_size: usize,
 }
 
+/// Validates PE32+ headers and buffer alignment, and expands `attrs.reserved_size` to cover the
+/// page-aligned PE32+ `SizeOfImage`.
+#[cfg(any(feature = "efi_boot_stub", test))]
+fn apply_pe_attributes(
+    attrs: KernelAttributes,
+    buffer: &[u8],
+    raw_size: usize,
+) -> Result<KernelAttributes, Error> {
+    let pe_image = boot::pe::PeImage::parse(buffer, raw_size)?;
+    let pe_attrs = pe_image.attributes();
+    let req_align = KERNEL_ALIGNMENT.max(pe_attrs.section_alignment.cast());
+    if !buffer.as_ptr().addr().is_multiple_of(req_align) {
+        return Err(Error::InvalidAlignment);
+    }
+    Ok(KernelAttributes {
+        reserved_size: attrs
+            .reserved_size
+            .max(pe_attrs.image_size.cast())
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Error::InvalidInput)?,
+        ..attrs
+    })
+}
+
 /// Parses the kernel image header for the current target architecture.
 fn parse_kernel_attributes(kernel: &[u8]) -> Result<KernelAttributes, Error> {
     let raw_size = kernel.len();
@@ -118,21 +149,17 @@ fn parse_kernel_attributes(kernel: &[u8]) -> Result<KernelAttributes, Error> {
                 raw_size,
                 // Account for potential appended payloads so kernel size exceeds header image_size.
                 reserved_size: raw_size.max(image_size),
-                page_size: crate::constants::PAGE_SIZE,
+                page_size: PAGE_SIZE,
             })
         }}
-        _ => Ok(KernelAttributes {
-            raw_size,
-            reserved_size: raw_size,
-            page_size: crate::constants::PAGE_SIZE,
-        }),
+        _ => Ok(KernelAttributes { raw_size, reserved_size: raw_size, page_size: PAGE_SIZE }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{constants::PAGE_SIZE, tests::read_test_data};
+    use crate::tests::read_test_data;
     use core::assert_matches;
 
     #[test]
@@ -144,7 +171,7 @@ mod tests {
 
     #[test]
     fn test_loaded_kernel_load_buffer_too_small() {
-        let kernel = read_test_data("android/kernel_a.img");
+        let kernel = read_test_data("android/gki_x86_64_bzimage");
         let mut load = vec![0u8; kernel.len() - 1];
 
         assert_matches!(
@@ -155,7 +182,7 @@ mod tests {
 
     #[test]
     fn test_loaded_kernel_load_right_sized_buffer() {
-        let kernel = read_test_data("android/kernel_a.img");
+        let kernel = read_test_data("android/gki_x86_64_bzimage");
         let mut load = vec![0u8; kernel.len()];
 
         let loaded = LoadedKernel::load(&kernel, &mut load).unwrap();
@@ -169,6 +196,45 @@ mod tests {
                 reserved_size: kernel.len(),
                 page_size: PAGE_SIZE,
             }
+        );
+    }
+
+    #[test]
+    fn test_apply_pe_attributes_aligns_reserved_size() {
+        let kernel = read_test_data("android/gki_x86_64_bzimage");
+        let mut backing = vec![0u8; kernel.len() * 2];
+        let buf = libgblutils::aligned_subslice(&mut backing, KERNEL_ALIGNMENT).unwrap();
+        buf[..kernel.len()].copy_from_slice(&kernel);
+        let base_attrs = KernelAttributes {
+            raw_size: kernel.len(),
+            reserved_size: kernel.len(),
+            page_size: PAGE_SIZE,
+        };
+
+        let attrs = apply_pe_attributes(base_attrs, buf, kernel.len()).unwrap();
+
+        assert_eq!(attrs.raw_size, kernel.len());
+        assert_eq!(attrs.page_size, PAGE_SIZE);
+        assert!(attrs.reserved_size >= kernel.len());
+        assert!(attrs.reserved_size.is_multiple_of(PAGE_SIZE));
+    }
+
+    #[test]
+    fn test_apply_pe_attributes_rejects_misaligned_buffer() {
+        let kernel = read_test_data("android/gki_x86_64_bzimage");
+        let mut backing = vec![0u8; kernel.len() * 2];
+        let aligned = libgblutils::aligned_subslice(&mut backing, KERNEL_ALIGNMENT).unwrap();
+        let buf = &mut aligned[1..];
+        buf[..kernel.len()].copy_from_slice(&kernel);
+        let base_attrs = KernelAttributes {
+            raw_size: kernel.len(),
+            reserved_size: kernel.len(),
+            page_size: PAGE_SIZE,
+        };
+
+        assert_matches!(
+            apply_pe_attributes(base_attrs, buf, kernel.len()),
+            Err(Error::InvalidAlignment)
         );
     }
 
