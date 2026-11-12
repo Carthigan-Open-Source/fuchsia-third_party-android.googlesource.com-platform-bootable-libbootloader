@@ -92,6 +92,7 @@ pub mod gbl_efi_boot_memory;
 pub mod gbl_efi_fastboot;
 pub mod gbl_efi_fastboot_transport;
 pub mod load_file2;
+pub mod loaded_image;
 pub mod memory_attribute;
 
 use crate::{
@@ -300,22 +301,23 @@ impl<'a, C: 'a + Identified, R> Provider<'a, C, R> {
     /// will automatically route back into the Rust backing implementation.
     ///
     /// The returned pointer is mutable because the UEFI C interface requires
-    /// it, but protocol pointers are shared and clients are not allowed to
-    /// write to them directly which we represent in Rust as a const ref with
-    /// interior mutability.
+    /// it. While most protocols treat the interface as shared and read-only,
+    /// some UEFI protocols permit clients to mutate data fields directly on the
+    /// C struct (wrapped internally in `UnsafeCell<C>`).
     ///
     /// # Safety
     ///
     /// `self` must outlive the returned pointer.
     ///
-    /// Any client calling into the returned pointer must also adhere to the
-    /// protocol definitions and requirements, such as:
+    /// Any client calling into or accessing the returned pointer must adhere to
+    /// the protocol definitions and requirements, such as:
     ///
-    /// * not writing directly to the pointer (shared non-mutable)
+    /// * only mutating fields permitted by the UEFI protocol specification, and
+    ///   never overwriting callback pointers that route back into `Provider`
     /// * only using the pointer within the supported TPL range
     ///
     /// This library's [Client] classes enforce proper usage, but other clients,
-    /// particulary those written in C, could cause undefined behavior if they
+    /// particularly those written in C, could cause undefined behavior if they
     /// violate the protocol requirements.
     pub fn to_ptr(self: Pin<&Self>) -> NonNull<C> {
         // With `#[repr(C)]` and `UnsafeCell<C>` at offset 0, a pointer to `Self` is also a
