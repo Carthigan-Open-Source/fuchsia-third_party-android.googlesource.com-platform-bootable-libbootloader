@@ -980,45 +980,70 @@ impl<'a> BootServices<'a> {
     }
 
     /// Installs a null protocol interface on a handle with
-    /// `EFI_BOOT_SERVICES.InstallProtocolInterface()`.
+    /// `EFI_BOOT_SERVICES.InstallProtocolInterface()` and returns the handle.
     ///
-    /// A null interface can be installed if no data structure are associated with protocol.
+    /// A null interface can be installed if no data structure is associated with the protocol.
+    /// Passing `None` for `handle` allocates a new handle.
     pub fn install_null_protocol_interface(
         &self,
-        handle: &mut EfiHandle,
+        handle: Option<DeviceHandle>,
         protocol: &EfiGuid,
-    ) -> Result<()> {
-        // SAFETY:
-        // * `self.boot_services.install_protocol_interface` points to an EFIAPI function or NULL.
-        // * `handle` and `protocol` outlives the call.
+    ) -> Result<DeviceHandle> {
+        let mut handle = handle.map_or(null(), |h| h.0);
+        // SAFETY: `handle` and `protocol` outlive the call.
         unsafe {
             efi_call!(
                 self.boot_services.install_protocol_interface,
-                handle as *mut _,
+                &mut handle as *mut _,
                 protocol as *const _,
                 EFI_INTERFACE_TYPE_EFI_NATIVE_INTERFACE,
+                null_mut()
+            )?;
+        }
+        Ok(DeviceHandle(handle))
+    }
+
+    /// Uninstalls a null protocol interface from a handle.
+    pub fn uninstall_null_protocol_interface(
+        &self,
+        handle: DeviceHandle,
+        protocol: &EfiGuid,
+    ) -> Result<()> {
+        // SAFETY:
+        // * `protocol` outlives the call.
+        // * A null protocol interface has no backing memory to dereference or free, so
+        //   uninstalling it while another driver holds it is at worst a logic error, not Rust
+        //   memory unsafety.
+        unsafe {
+            efi_call!(
+                self.boot_services.uninstall_protocol_interface,
+                handle.0,
+                protocol as *const _,
                 null_mut()
             )
         }
     }
 
-    /// Installs a protocol interface from a Rust implementation.
+    /// Installs a protocol interface from a Rust implementation and returns a token for
+    /// [`Self::uninstall_protocol_from_rust`].
     ///
-    /// This is a convenience function that creates a [Provider] from a Rust implementation
-    /// and installs it as a protocol interface.
-    ///
-    /// The method allocates and leaks a [Provider] for each protocol installed.
+    /// Dropping the returned token without uninstalling leaves the protocol installed and leaks
+    /// its backing provider so firmware never holds a dangling pointer.
     pub fn install_protocol_from_rust<T: ProtocolInfo, R>(
         &self,
-        handle: Option<&mut EfiHandle>,
+        handle: Option<DeviceHandle>,
         rust_impl: &'static R,
-    ) -> Result<()>
+    ) -> Result<InstalledProtocol<T, R>>
     where
-        T::InterfaceType: Identified + BridgeToRust<R>,
+        T::InterfaceType: Identified + BridgeToRust<R> + 'static,
     {
-        let mut null: EfiHandle = null_mut();
-        let handle = handle.unwrap_or(&mut null);
-        let provider = Box::into_raw(Box::new(Provider::<T::InterfaceType, R>::new(rust_impl)));
+        let mut handle = handle.map_or(null(), |h| h.0);
+        // SAFETY: `Box::into_raw` always returns a non-null pointer.
+        let provider = unsafe {
+            NonNull::new_unchecked(Box::into_raw(Box::new(Provider::<T::InterfaceType, R>::new(
+                rust_impl,
+            ))))
+        };
         // SAFETY:
         // * `handle` is an optional output parameter. It is either NULL or points to a valid
         //   handle. It is not retained and outlives the call.
@@ -1027,17 +1052,59 @@ impl<'a> BootServices<'a> {
         let res = unsafe {
             efi_call!(
                 self.boot_services.install_protocol_interface,
-                handle as *mut _,
+                &mut handle as *mut _,
                 &T::GUID,
                 EFI_INTERFACE_TYPE_EFI_NATIVE_INTERFACE,
-                provider.cast::<core::ffi::c_void>()
+                provider.as_ptr().cast::<core::ffi::c_void>()
             )
         };
         if let Err(e) = res {
             // SAFETY: `provider` came from `Box::into_raw` above and was not installed.
-            drop(unsafe { Box::from_raw(provider) });
+            drop(unsafe { Box::from_raw(provider.as_ptr()) });
             return Err(e);
         }
+        Ok(InstalledProtocol { handle: DeviceHandle(handle), provider })
+    }
+
+    /// Uninstalls a protocol interface installed via [`Self::install_protocol_from_rust`] and
+    /// reclaims its backing [`Provider`].
+    ///
+    /// If uninstallation fails, returns the error along with the original [`InstalledProtocol`]
+    /// token so the caller can retry or explicitly drop it (leaking the backing [`Provider`] so
+    /// firmware never retains a dangling pointer).
+    ///
+    /// # Safety
+    ///
+    /// * No active consumer (such as an open [`Protocol`] or C client) may retain or access
+    ///   pointers or references to this protocol interface during or after uninstallation, as this
+    ///   function frees the backing [`Provider`] upon success.
+    pub unsafe fn uninstall_protocol_from_rust<T: ProtocolInfo, R: 'static>(
+        &self,
+        installed: InstalledProtocol<T, R>,
+    ) -> core::result::Result<(), (Error, InstalledProtocol<T, R>)>
+    where
+        T::InterfaceType: Identified + 'static,
+    {
+        // SAFETY:
+        // * `installed.handle.0` and `installed.provider` come from
+        //   `Self::install_protocol_from_rust` and remain valid until freed below.
+        // * `&T::GUID` outlives the call and is not retained.
+        if let Err(e) = unsafe {
+            efi_call!(
+                self.boot_services.uninstall_protocol_interface,
+                installed.handle.0,
+                &T::GUID,
+                installed.provider.as_ptr().cast()
+            )
+        } {
+            return Err((e, installed));
+        }
+        // SAFETY:
+        // * `installed.provider` was allocated via `Box::into_raw` in
+        //   `Self::install_protocol_from_rust`.
+        // * `UninstallProtocolInterface` succeeded, so firmware no longer holds the pointer.
+        // * The caller guarantees no active consumer retains references to `installed.provider`.
+        drop(unsafe { Box::from_raw(installed.provider.as_ptr()) });
         Ok(())
     }
 
@@ -1079,6 +1146,43 @@ impl<'a> BootServices<'a> {
         })?;
 
         Ok(LoadedEfiImage { efi_entry: self.efi_entry, image_handle, protocol })
+    }
+}
+
+/// Token representing a Rust-backed protocol installed via
+/// [`BootServices::install_protocol_from_rust`].
+///
+/// Dropping this value without uninstalling leaves the protocol installed in the UEFI protocol
+/// database and intentionally leaks its backing [`Provider`] so firmware never holds a dangling
+/// pointer.
+#[must_use = "dropping leaks the Provider and leaves the protocol installed"]
+pub struct InstalledProtocol<T: ProtocolInfo, R: 'static>
+where
+    T::InterfaceType: Identified + 'static,
+{
+    handle: DeviceHandle,
+    provider: NonNull<Provider<'static, T::InterfaceType, R>>,
+}
+
+impl<T: ProtocolInfo, R: 'static> InstalledProtocol<T, R>
+where
+    T::InterfaceType: Identified + 'static,
+{
+    /// Returns the handle on which the protocol was installed.
+    pub fn handle(&self) -> DeviceHandle {
+        self.handle
+    }
+}
+
+impl<T: ProtocolInfo, R: 'static> core::fmt::Debug for InstalledProtocol<T, R>
+where
+    T::InterfaceType: Identified + 'static,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InstalledProtocol")
+            .field("handle", &self.handle)
+            .field("provider", &self.provider)
+            .finish()
     }
 }
 
@@ -1774,18 +1878,25 @@ mod allocation {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::protocol::{block_io::BlockIoProtocol, ProtocolInfo, Requirement, Revision};
+    use crate::protocol::{
+        block_io::BlockIoProtocol,
+        device_path::{EfiInitrdDevicePathProtocol, InitrdDevicePathProtocol},
+        ProtocolInfo, Requirement, Revision,
+    };
     use crate::DeviceHandle;
     use alloc::string::String;
-    use core::ptr::{from_mut, NonNull};
+    use core::{
+        assert_matches,
+        ptr::{from_mut, NonNull},
+    };
     use efi_types::{
-        EfiBlockIoProtocol, EfiEventNotify, EfiHandle, EfiLocateHandleSearchType,
+        EfiBlockIoProtocol, EfiEventNotify, EfiHandle, EfiInterfaceType, EfiLocateHandleSearchType,
         EfiMemoryAttribute, EfiOpenProtocolAttributes, EfiSimpleTextOutputProtocol, EfiStatus,
         EfiTpl, GblEfiDebugErrorTag, GblEfiDebugProtocol, EFI_MEMORY_TYPE_LOADER_CODE,
-        EFI_MEMORY_TYPE_LOADER_DATA, EFI_STATUS_BUFFER_TOO_SMALL, EFI_STATUS_DEVICE_ERROR,
-        EFI_STATUS_INVALID_PARAMETER, EFI_STATUS_NOT_FOUND, EFI_STATUS_NOT_READY,
-        EFI_STATUS_SUCCESS, EFI_STATUS_UNSUPPORTED, EFI_TPL_APPLICATION,
-        GBL_EFI_DEBUG_ERROR_TAG_ASSERTION_ERROR,
+        EFI_MEMORY_TYPE_LOADER_DATA, EFI_STATUS_ACCESS_DENIED, EFI_STATUS_BUFFER_TOO_SMALL,
+        EFI_STATUS_DEVICE_ERROR, EFI_STATUS_INVALID_PARAMETER, EFI_STATUS_NOT_FOUND,
+        EFI_STATUS_NOT_READY, EFI_STATUS_OUT_OF_RESOURCES, EFI_STATUS_SUCCESS,
+        EFI_STATUS_UNSUPPORTED, EFI_TPL_APPLICATION, GBL_EFI_DEBUG_ERROR_TAG_ASSERTION_ERROR,
     };
     use std::{
         cell::RefCell,
@@ -1831,6 +1942,8 @@ mod test {
         pub reset_trace: ResetTrace,
         pub set_watchdog_timer_trace: SetWatchdogTimerTrace,
         pub tpl_trace: TplTrace,
+        pub install_protocol_interface_trace: InstallProtocolInterfaceTrace,
+        pub uninstall_protocol_interface_trace: UninstallProtocolInterfaceTrace,
     }
 
     // Declares a global instance of EfiCallTraces.
@@ -1862,6 +1975,69 @@ mod test {
         EFI_CALL_TRACES.with(|traces| {
             traces.borrow_mut().free_pool_trace.inputs.push_back(buf);
             EFI_STATUS_SUCCESS
+        })
+    }
+
+    /// `EFI_BOOT_SERVICE.InstallProtocolInterface()` test implementation.
+    #[derive(Default)]
+    pub struct InstallProtocolInterfaceTrace {
+        // Capture `(initial_handle, protocol, intf_type, intf)`.
+        pub inputs: VecDeque<(EfiHandle, EfiGuid, EfiInterfaceType, *mut core::ffi::c_void)>,
+        // Return `(new_handle, status)`; `new_handle` is written to `*handle` only when `*handle`
+        // is null and `status == EFI_STATUS_SUCCESS`.
+        pub outputs: VecDeque<(EfiHandle, EfiStatus)>,
+    }
+
+    /// Mock of the `EFI_BOOT_SERVICE.InstallProtocolInterface` C API in test environment.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `handle` is valid to read and write and `protocol` is valid to read.
+    unsafe extern "efiapi" fn install_protocol_interface(
+        handle: *mut EfiHandle,
+        protocol: *const EfiGuid,
+        intf_type: EfiInterfaceType,
+        intf: *mut core::ffi::c_void,
+    ) -> EfiStatus {
+        // SAFETY: By function safety precondition, `handle` and `protocol` are valid to read.
+        let (in_handle, protocol) = unsafe { (*handle, *protocol) };
+        EFI_CALL_TRACES.with(|traces| {
+            let trace = &mut traces.borrow_mut().install_protocol_interface_trace;
+            trace.inputs.push_back((in_handle, protocol, intf_type, intf));
+            let (out_handle, status) = trace.outputs.pop_front().unwrap();
+            if status == EFI_STATUS_SUCCESS && in_handle.is_null() {
+                // SAFETY: By function safety precondition, `handle` is valid to write to.
+                unsafe { *handle = out_handle };
+            }
+            status
+        })
+    }
+
+    /// `EFI_BOOT_SERVICE.UninstallProtocolInterface()` test implementation.
+    #[derive(Default)]
+    pub struct UninstallProtocolInterfaceTrace {
+        // Capture `(handle, protocol, intf)`.
+        pub inputs: VecDeque<(EfiHandle, EfiGuid, *mut core::ffi::c_void)>,
+        // Return `status`.
+        pub outputs: VecDeque<EfiStatus>,
+    }
+
+    /// Mock of the `EFI_BOOT_SERVICE.UninstallProtocolInterface` C API in test environment.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `protocol` is valid to read.
+    unsafe extern "efiapi" fn uninstall_protocol_interface(
+        handle: EfiHandle,
+        protocol: *const EfiGuid,
+        intf: *mut core::ffi::c_void,
+    ) -> EfiStatus {
+        // SAFETY: By function safety precondition, `protocol` is valid to read.
+        let protocol = unsafe { *protocol };
+        EFI_CALL_TRACES.with(|traces| {
+            let trace = &mut traces.borrow_mut().uninstall_protocol_interface_trace;
+            trace.inputs.push_back((handle, protocol, intf));
+            trace.outputs.pop_front().unwrap()
         })
     }
 
@@ -2376,6 +2552,8 @@ mod test {
             raise_tpl: Some(raise_tpl),
             restore_tpl: Some(restore_tpl),
             set_watchdog_timer: Some(set_watchdog_timer),
+            install_protocol_interface: Some(install_protocol_interface),
+            uninstall_protocol_interface: Some(uninstall_protocol_interface),
             ..Default::default()
         };
         systab.boot_services = &mut boot_services as *mut _;
@@ -3460,5 +3638,273 @@ mod test {
             })
         };
         assert!(matches!(res, Err(Error::InvalidInput)));
+    }
+
+    #[test]
+    fn test_install_protocol_from_rust_allocates_new_handle() {
+        run_test(|image_handle, systab_ptr| {
+            let efi_entry = EfiEntry { image_handle, systab_ptr };
+            let bs = efi_entry.system_table().boot_services();
+            let mut handle_storage = 0usize;
+            let expected_handle = as_efi_handle(&mut handle_storage);
+            EFI_CALL_TRACES.with(|traces| {
+                traces
+                    .borrow_mut()
+                    .install_protocol_interface_trace
+                    .outputs
+                    .push_back((expected_handle, EFI_STATUS_SUCCESS));
+            });
+
+            let installed = bs
+                .install_protocol_from_rust::<InitrdDevicePathProtocol, _>(
+                    None,
+                    &InitrdDevicePathProtocol,
+                )
+                .unwrap();
+
+            assert_eq!(installed.handle(), DeviceHandle::new(expected_handle));
+            EFI_CALL_TRACES.with(|traces| {
+                let inputs = &traces.borrow().install_protocol_interface_trace.inputs;
+                assert_eq!(inputs.len(), 1);
+                let (in_handle, guid, intf_type, intf) = inputs[0];
+                assert_eq!(in_handle, null());
+                assert_eq!(guid, EfiInitrdDevicePathProtocol::GUID);
+                assert_eq!(intf_type, EFI_INTERFACE_TYPE_EFI_NATIVE_INTERFACE);
+                assert!(!intf.is_null());
+            });
+        });
+    }
+
+    #[test]
+    fn test_install_protocol_from_rust_uses_existing_handle() {
+        run_test(|image_handle, systab_ptr| {
+            let efi_entry = EfiEntry { image_handle, systab_ptr };
+            let bs = efi_entry.system_table().boot_services();
+            let mut handle_storage = 0usize;
+            let existing_handle = as_efi_handle(&mut handle_storage);
+            EFI_CALL_TRACES.with(|traces| {
+                traces
+                    .borrow_mut()
+                    .install_protocol_interface_trace
+                    .outputs
+                    .push_back((null(), EFI_STATUS_SUCCESS));
+            });
+
+            let installed = bs
+                .install_protocol_from_rust::<InitrdDevicePathProtocol, _>(
+                    Some(DeviceHandle::new(existing_handle)),
+                    &InitrdDevicePathProtocol,
+                )
+                .unwrap();
+
+            assert_eq!(installed.handle(), DeviceHandle::new(existing_handle));
+            EFI_CALL_TRACES.with(|traces| {
+                let inputs = &traces.borrow().install_protocol_interface_trace.inputs;
+                assert_eq!(inputs.len(), 1);
+                assert_eq!(inputs[0].0, existing_handle);
+            });
+        });
+    }
+
+    #[test]
+    fn test_install_protocol_from_rust_error() {
+        run_test(|image_handle, systab_ptr| {
+            let efi_entry = EfiEntry { image_handle, systab_ptr };
+            let bs = efi_entry.system_table().boot_services();
+            EFI_CALL_TRACES.with(|traces| {
+                traces
+                    .borrow_mut()
+                    .install_protocol_interface_trace
+                    .outputs
+                    .push_back((null(), EFI_STATUS_OUT_OF_RESOURCES));
+            });
+
+            let res = bs.install_protocol_from_rust::<InitrdDevicePathProtocol, _>(
+                None,
+                &InitrdDevicePathProtocol,
+            );
+
+            assert_matches!(res, Err(Error::OutOfResources));
+        });
+    }
+
+    #[test]
+    fn test_uninstall_protocol_from_rust() {
+        run_test(|image_handle, systab_ptr| {
+            let efi_entry = EfiEntry { image_handle, systab_ptr };
+            let bs = efi_entry.system_table().boot_services();
+            let mut handle_storage = 0usize;
+            let expected_handle = as_efi_handle(&mut handle_storage);
+            EFI_CALL_TRACES.with(|traces| {
+                let mut traces = traces.borrow_mut();
+                traces
+                    .install_protocol_interface_trace
+                    .outputs
+                    .push_back((expected_handle, EFI_STATUS_SUCCESS));
+                traces.uninstall_protocol_interface_trace.outputs.push_back(EFI_STATUS_SUCCESS);
+            });
+            let installed = bs
+                .install_protocol_from_rust::<InitrdDevicePathProtocol, _>(
+                    None,
+                    &InitrdDevicePathProtocol,
+                )
+                .unwrap();
+            let installed_intf = installed.provider.as_ptr().cast();
+
+            // SAFETY: `installed` was installed above and has no active consumers.
+            unsafe { bs.uninstall_protocol_from_rust(installed) }.unwrap();
+
+            EFI_CALL_TRACES.with(|traces| {
+                assert_eq!(
+                    traces.borrow().uninstall_protocol_interface_trace.inputs,
+                    [(expected_handle, EfiInitrdDevicePathProtocol::GUID, installed_intf)]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn test_uninstall_protocol_from_rust_error_returns_token_for_retry() {
+        run_test(|image_handle, systab_ptr| {
+            let efi_entry = EfiEntry { image_handle, systab_ptr };
+            let bs = efi_entry.system_table().boot_services();
+            let mut handle_storage = 0usize;
+            let expected_handle = as_efi_handle(&mut handle_storage);
+            EFI_CALL_TRACES.with(|traces| {
+                let mut traces = traces.borrow_mut();
+                traces
+                    .install_protocol_interface_trace
+                    .outputs
+                    .push_back((expected_handle, EFI_STATUS_SUCCESS));
+                traces.uninstall_protocol_interface_trace.outputs =
+                    VecDeque::from([EFI_STATUS_ACCESS_DENIED, EFI_STATUS_SUCCESS]);
+            });
+            let installed = bs
+                .install_protocol_from_rust::<InitrdDevicePathProtocol, _>(
+                    None,
+                    &InitrdDevicePathProtocol,
+                )
+                .unwrap();
+            let installed_intf = installed.provider.as_ptr().cast();
+
+            // SAFETY: `installed` was installed above and has no active consumers.
+            let (err, token) = unsafe { bs.uninstall_protocol_from_rust(installed) }.unwrap_err();
+            assert_eq!(err, Error::AccessDenied);
+            assert_eq!(token.handle(), DeviceHandle::new(expected_handle));
+
+            // SAFETY: `token` is still installed after the failed uninstall above.
+            unsafe { bs.uninstall_protocol_from_rust(token) }.unwrap();
+
+            EFI_CALL_TRACES.with(|traces| {
+                assert_eq!(
+                    traces.borrow().uninstall_protocol_interface_trace.inputs,
+                    [
+                        (expected_handle, EfiInitrdDevicePathProtocol::GUID, installed_intf),
+                        (expected_handle, EfiInitrdDevicePathProtocol::GUID, installed_intf),
+                    ]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn test_install_null_protocol_interface_allocates_new_handle() {
+        run_test(|image_handle, systab_ptr| {
+            let efi_entry = EfiEntry { image_handle, systab_ptr };
+            let bs = efi_entry.system_table().boot_services();
+            let mut handle_storage = 0usize;
+            let expected_handle = as_efi_handle(&mut handle_storage);
+            EFI_CALL_TRACES.with(|traces| {
+                traces
+                    .borrow_mut()
+                    .install_protocol_interface_trace
+                    .outputs
+                    .push_back((expected_handle, EFI_STATUS_SUCCESS));
+            });
+
+            let handle = bs
+                .install_null_protocol_interface(None, &EfiInitrdDevicePathProtocol::GUID)
+                .unwrap();
+
+            assert_eq!(handle, DeviceHandle::new(expected_handle));
+            EFI_CALL_TRACES.with(|traces| {
+                assert_eq!(
+                    traces.borrow().install_protocol_interface_trace.inputs,
+                    [(
+                        null(),
+                        EfiInitrdDevicePathProtocol::GUID,
+                        EFI_INTERFACE_TYPE_EFI_NATIVE_INTERFACE,
+                        null_mut(),
+                    )]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn test_install_null_protocol_interface_uses_existing_handle() {
+        run_test(|image_handle, systab_ptr| {
+            let efi_entry = EfiEntry { image_handle, systab_ptr };
+            let bs = efi_entry.system_table().boot_services();
+            let mut handle_storage = 0usize;
+            let existing_handle = as_efi_handle(&mut handle_storage);
+            EFI_CALL_TRACES.with(|traces| {
+                traces
+                    .borrow_mut()
+                    .install_protocol_interface_trace
+                    .outputs
+                    .push_back((null(), EFI_STATUS_SUCCESS));
+            });
+
+            let handle = bs
+                .install_null_protocol_interface(
+                    Some(DeviceHandle::new(existing_handle)),
+                    &EfiInitrdDevicePathProtocol::GUID,
+                )
+                .unwrap();
+
+            assert_eq!(handle, DeviceHandle::new(existing_handle));
+            EFI_CALL_TRACES.with(|traces| {
+                assert_eq!(
+                    traces.borrow().install_protocol_interface_trace.inputs,
+                    [(
+                        existing_handle,
+                        EfiInitrdDevicePathProtocol::GUID,
+                        EFI_INTERFACE_TYPE_EFI_NATIVE_INTERFACE,
+                        null_mut(),
+                    )]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn test_uninstall_null_protocol_interface() {
+        run_test(|image_handle, systab_ptr| {
+            let efi_entry = EfiEntry { image_handle, systab_ptr };
+            let bs = efi_entry.system_table().boot_services();
+            let mut handle_storage = 0usize;
+            let handle = as_efi_handle(&mut handle_storage);
+            EFI_CALL_TRACES.with(|traces| {
+                traces
+                    .borrow_mut()
+                    .uninstall_protocol_interface_trace
+                    .outputs
+                    .push_back(EFI_STATUS_SUCCESS);
+            });
+
+            bs.uninstall_null_protocol_interface(
+                DeviceHandle::new(handle),
+                &EfiInitrdDevicePathProtocol::GUID,
+            )
+            .unwrap();
+
+            EFI_CALL_TRACES.with(|traces| {
+                assert_eq!(
+                    traces.borrow().uninstall_protocol_interface_trace.inputs,
+                    [(handle, EfiInitrdDevicePathProtocol::GUID, null_mut())]
+                );
+            });
+        });
     }
 }

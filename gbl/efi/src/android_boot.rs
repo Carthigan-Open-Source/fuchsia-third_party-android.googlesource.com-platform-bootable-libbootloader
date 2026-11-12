@@ -14,6 +14,8 @@
 
 use crate::{fastboot::efi_gbl_fastboot_entry, ops::Ops};
 use core::convert::Infallible;
+#[cfg(all(feature = "efi_boot_stub", target_arch = "aarch64"))]
+use efi::DeviceHandle;
 use efi::{efi_println, EfiEntry};
 use libgbl::{
     android_boot::{android_main, BootBuffer, LoadedKernel},
@@ -261,7 +263,7 @@ pub unsafe fn efi_android_boot(
         }
 
         #[cfg(target_arch = "aarch64")]
-        {
+        let fixed_handle = {
             // SAFETY: The boot app should either succeed by never returning, or fail by triggering
             // an infinite loop or system reset, so `fdt` with 'static lifetime is never
             // deallocated during EFI execution.
@@ -273,15 +275,14 @@ pub unsafe fn efi_android_boot(
             // virtual KASLR which is controlled via kaslr-seed FDT node).
             // TODO: Do we really want this? Do we want the firmware to handle KASLR or rely on the
             // kernel to relocate itself?
-            let mut image_handle = loaded_image.image_handle();
             bs.install_null_protocol_interface(
-                &mut image_handle,
+                Some(DeviceHandle::new(loaded_image.image_handle())),
                 &efi::LINUX_EFI_LOADED_IMAGE_FIXED_GUID,
-            )?;
-        }
+            )?
+        };
 
         #[cfg(target_arch = "x86_64")]
-        {
+        let (initrd_lf2_proto, initrd_dp_proto) = {
             use efi::protocol::{
                 device_path::InitrdDevicePathProtocol,
                 load_file2::{InitrdLoadFile2Protocol, LoadFile2Protocol},
@@ -299,23 +300,44 @@ pub unsafe fn efi_android_boot(
                 MutexGuard::leak(INITRD_DEVICE_PATH.lock())
             };
 
-            let mut initrd_handle: efi_types::EfiHandle = core::ptr::null_mut();
-            bs.install_protocol_from_rust::<LoadFile2Protocol, _>(
-                Some(&mut initrd_handle),
-                initrd_load_file2,
-            )?;
-            bs.install_protocol_from_rust::<InitrdDevicePathProtocol, _>(
-                Some(&mut initrd_handle),
-                initrd_device_path,
-            )?;
+            let initrd_lf2_proto =
+                bs.install_protocol_from_rust::<LoadFile2Protocol, _>(None, initrd_load_file2)?;
+            let initrd_dp_proto = match bs
+                .install_protocol_from_rust::<InitrdDevicePathProtocol, _>(
+                    Some(initrd_lf2_proto.handle()),
+                    initrd_device_path,
+                ) {
+                Ok(proto) => proto,
+                Err(e) => {
+                    // SAFETY: `initrd_lf2_proto` was just installed and has no active consumers.
+                    let _ = unsafe { bs.uninstall_protocol_from_rust(initrd_lf2_proto) };
+                    return Err(e.into());
+                }
+            };
 
             efi_println!(entry, "Installed initrd LoadFile2 protocol and handle");
-        }
+            (initrd_lf2_proto, initrd_dp_proto)
+        };
 
         efi_println!(entry, "Starting kernel EFI boot stub");
         // SAFETY: By this function's `# Safety` contract, `kernel` is a valid Linux kernel image
-        // safe to execute; if `start()` returns, this function panics immediately.
+        // safe to execute; if `start()` returns, this function cleans up installed protocols and
+        // panics immediately.
         let res = unsafe { loaded_image.start() };
+        #[cfg(target_arch = "aarch64")]
+        let _ = bs.uninstall_null_protocol_interface(
+            fixed_handle,
+            &efi::LINUX_EFI_LOADED_IMAGE_FIXED_GUID,
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: `loaded_image.start()` returned, so no active consumer retains references to
+            // `initrd_dp_proto`.
+            let _ = unsafe { bs.uninstall_protocol_from_rust(initrd_dp_proto) };
+            // SAFETY: `loaded_image.start()` returned, so no active consumer retains references to
+            // `initrd_lf2_proto`.
+            let _ = unsafe { bs.uninstall_protocol_from_rust(initrd_lf2_proto) };
+        }
         panic!("Failed to start kernel boot stub or kernel boot stub returned with error: {res:?}");
     }
 }

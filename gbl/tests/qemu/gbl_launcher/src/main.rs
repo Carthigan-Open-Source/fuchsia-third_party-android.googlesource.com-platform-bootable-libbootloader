@@ -68,18 +68,22 @@ pub unsafe extern "C" fn efi_main(image_handle: EfiHandle, systab_ptr: *mut EfiS
 
     static GBL_EFI_BOOT_MEMORY_MANAGED: GblEfiBootMemoryManaged<GblEfiBootMemoryImpl> =
         GblEfiBootMemoryManaged::new(GblEfiBootMemoryImpl);
-    bs.install_protocol_from_rust::<GblBootMemoryProtocol, _>(None, &GBL_EFI_BOOT_MEMORY_MANAGED)
+    let _ = bs
+        .install_protocol_from_rust::<GblBootMemoryProtocol, _>(None, &GBL_EFI_BOOT_MEMORY_MANAGED)
         .unwrap();
 
     static GBL_EFI_BOOT_CONTROL_IMPL: GblEfiBootControlImpl = GblEfiBootControlImpl;
-    bs.install_protocol_from_rust::<GblBootControlProtocol, _>(None, &GBL_EFI_BOOT_CONTROL_IMPL)
+    let _ = bs
+        .install_protocol_from_rust::<GblBootControlProtocol, _>(None, &GBL_EFI_BOOT_CONTROL_IMPL)
         .unwrap();
 
     static GBL_EFI_FASTBOOT_IMPL: GblEfiFastbootImpl = GblEfiFastbootImpl;
-    bs.install_protocol_from_rust::<GblFastbootProtocol, _>(None, &GBL_EFI_FASTBOOT_IMPL).unwrap();
+    let _ = bs
+        .install_protocol_from_rust::<GblFastbootProtocol, _>(None, &GBL_EFI_FASTBOOT_IMPL)
+        .unwrap();
 
     static GBL_EFI_AVF_IMPL: GblEfiAvfImpl = GblEfiAvfImpl;
-    bs.install_protocol_from_rust::<GblAvfProtocol, _>(None, &GBL_EFI_AVF_IMPL).unwrap();
+    let _ = bs.install_protocol_from_rust::<GblAvfProtocol, _>(None, &GBL_EFI_AVF_IMPL).unwrap();
 
     // Fastboot over vsock
     efi_println!(entry, "Initializing vsock {:?}", gbl_vsock_init(&entry));
@@ -90,7 +94,9 @@ pub unsafe extern "C" fn efi_main(image_handle: EfiHandle, systab_ptr: *mut EfiS
     efi_println!(entry, "Installing fastboot over vsock transports");
     for transport in FASTBOOT_VSOCK_TRANSPORT.iter() {
         transport.init().unwrap();
-        bs.install_protocol_from_rust::<GblFastbootTransportProtocol, _>(None, transport).unwrap();
+        let _ = bs
+            .install_protocol_from_rust::<GblFastbootTransportProtocol, _>(None, transport)
+            .unwrap();
     }
 
     let mut gbl_file =
