@@ -40,7 +40,7 @@ use efi_types::{
     GblEfiFastbootMessageType, GblEfiVerifiedDeviceTree,
 };
 use liberror::{Error, Result};
-use libgbl::gbl_avb::SpecializedPartition;
+use libgbl::{gbl_avb::SpecializedPartition, ops::LoadedOsAction};
 use mockall::mock;
 
 /// Mock `Protocol` type.
@@ -576,7 +576,7 @@ pub mod gbl_efi_boot_control {
             pub fn handle_loaded_os(
                 &self,
                 os: &GblEfiLoadedOs
-            ) -> Result<()>;
+            ) -> Result<LoadedOsAction>;
         }
     }
 

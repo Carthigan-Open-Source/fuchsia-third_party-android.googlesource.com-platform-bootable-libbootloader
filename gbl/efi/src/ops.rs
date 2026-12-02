@@ -76,8 +76,9 @@ use libgbl::{
     metrics::{FirmwareVersion, FirmwareVersionMetrics, GblMetrics, GblTime},
     ops::{
         AvbIoError, AvbIoResult, BootBufferType, CertPermanentAttributes, FailSender,
-        FastbootPartitionType, InfoSender, LockState, LockType, OkaySender, OneShotBootMode,
-        PartitionBuffer, RebootMode, RngAlgorithm as GblRngAlgorithm, Slot, SHA256_DIGEST_SIZE,
+        FastbootPartitionType, InfoSender, LoadedOsAction, LockState, LockType, OkaySender,
+        OneShotBootMode, PartitionBuffer, RebootMode, RngAlgorithm as GblRngAlgorithm, Slot,
+        SHA256_DIGEST_SIZE,
     },
     partition::{GblDisk, RawName},
     GblOps, Os,
@@ -1192,7 +1193,7 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
         kernel: &[u8],
         ramdisk: &[u8],
         device_tree: &[u8],
-    ) -> Result<()> {
+    ) -> Result<LoadedOsAction> {
         self.open_boot_control_protocol()?.handle_loaded_os(&efi_types::GblEfiLoadedOs {
             kernel_size: kernel.len(),
             kernel: kernel.as_ptr() as _,
@@ -1343,7 +1344,10 @@ mod test {
     use super::*;
     use ::efi::protocol::Revision;
     use core::iter::Empty;
-    use efi_mocks::{protocol::gbl_efi_avb::GblAvbProtocol, MockEfi};
+    use efi_mocks::{
+        protocol::{gbl_efi_avb::GblAvbProtocol, WithRevision},
+        MockEfi,
+    };
     use efi_types::{GblEfiAvfDiceScheme, GBL_EFI_AVF_DICE_SCHEME_INVALID};
     use libgbl::{
         device_tree::{
@@ -1423,6 +1427,33 @@ mod test {
                 .install();
         let ops = Ops::new(installed.entry(), &[], None, 0);
         assert!(ops.open_boot_control_protocol().is_ok());
+    }
+
+    #[test]
+    fn handle_loaded_os_forwards_action_and_errors() {
+        for expected in [
+            Ok(LoadedOsAction::ContinueBoot),
+            Ok(LoadedOsAction::PauseInFastboot),
+            Err(Error::Aborted),
+            Err(Error::DeviceError),
+        ] {
+            let mut mock_efi = MockEfi::new();
+            mock_efi
+                .boot_services
+                .expect_find_first_and_open::<GblBootControlProtocol>()
+                .returning(move || {
+                    let mut proto =
+                        GblBootControlProtocol::with_revision(Revision { major: 1, minor: 1 });
+                    proto.expect_handle_loaded_os().returning(move |_| expected);
+                    Ok(proto)
+                });
+            let installed = mock_efi.install();
+            let mut ops = Ops::new(installed.entry(), &[], None, 0);
+            assert_eq!(
+                ops.handle_loaded_os(b"fake_kernel", b"fake_ramdisk", b"fake_fdt"),
+                expected
+            );
+        }
     }
 
     #[test]

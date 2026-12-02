@@ -79,6 +79,15 @@ pub enum OneShotBootMode {
     Recovery,
 }
 
+/// Action requested by firmware from `GblOps::handle_loaded_os()`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LoadedOsAction {
+    /// Proceed with booting the loaded OS.
+    ContinueBoot,
+    /// Abort the boot attempt and pause in post-load fastboot (unlocked devices only).
+    PauseInFastboot,
+}
+
 /// Represents a partition buffer for return by `GblOps::get_partition_buffer()`.
 pub enum PartitionBuffer<T> {
     /// Buffer with preloaded partition image.
@@ -789,14 +798,17 @@ pub trait GblOps<'a> {
     /// * `ramdisk`: Ramdisk image.
     /// * `device_tree`: Device tree image.
     ///
-    /// Returns Ok(()) if loaded OS images are successfully handled.
-    /// Returns Err(Error::Unsupported) if FW doesn't need to handle OS images.
+    /// Returns `Ok(LoadedOsAction::ContinueBoot)` if loaded OS images are successfully handled.
+    /// Returns `Ok(LoadedOsAction::PauseInFastboot)` if firmware aborted handoff and requested a
+    /// post-load fastboot pause (honored only on unlocked devices; treated as `Error::Aborted` on
+    /// locked devices).
+    /// Returns `Err(Error::Unsupported)` if FW doesn't need to handle OS images.
     fn handle_loaded_os(
         &mut self,
         kernel: &[u8],
         ramdisk: &[u8],
         device_tree: &[u8],
-    ) -> Result<(), Error>;
+    ) -> Result<LoadedOsAction, Error>;
 
     /// Returns the base stack pointer if available
     fn get_base_sp(&mut self) -> Option<usize>;
@@ -1230,7 +1242,7 @@ impl<'r, 'a: 'r, T: GblOps<'a>> GblOps<'a> for RambootOps<'r, T> {
         unreachable!()
     }
 
-    fn handle_loaded_os(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), Error> {
+    fn handle_loaded_os(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Result<LoadedOsAction, Error> {
         // Ramboot should never call this interface.
         unreachable!()
     }
@@ -1714,7 +1726,7 @@ pub(crate) mod test {
 
         /// Custom handler for `Self::handle_loaded_os`.
         pub handle_loaded_os_handler:
-            Option<&'a mut dyn FnMut(&[u8], &[u8], &[u8]) -> Result<(), Error>>,
+            Option<&'a mut dyn FnMut(&[u8], &[u8], &[u8]) -> Result<LoadedOsAction, Error>>,
 
         /// Captured console output written via `console_out`.
         pub console_logs: String,
@@ -2336,10 +2348,10 @@ pub(crate) mod test {
             kernel: &[u8],
             ramdisk: &[u8],
             device_tree: &[u8],
-        ) -> Result<(), Error> {
+        ) -> Result<LoadedOsAction, Error> {
             match self.handle_loaded_os_handler {
                 Some(ref mut func) => (*func)(kernel, ramdisk, device_tree),
-                None => Ok(()),
+                None => Ok(LoadedOsAction::ContinueBoot),
             }
         }
 
@@ -2602,7 +2614,12 @@ pub(crate) mod test {
             false
         }
 
-        fn handle_loaded_os(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), Error> {
+        fn handle_loaded_os(
+            &mut self,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<LoadedOsAction, Error> {
             Err(Error::Unsupported)
         }
 
