@@ -39,6 +39,7 @@ use core::{
     ops::Range,
 };
 use liberror::Error;
+use libutils::InfallibleCast;
 use safemath::SafeNum;
 use uuid::Uuid;
 
@@ -337,6 +338,28 @@ impl<'a, 'b, 'c, 'p, T: GblOps<'p>> GblAvbOps<'a, 'b, 'c, T, T::ReservedMemory> 
         };
         Ok(())
     }
+
+    /// Returns the preloaded buffer of `partition`, trimmed to the partition size, if it holds
+    /// the entire partition. A shorter buffer is not used. A partition that is not on disk exists
+    /// only as its preloaded buffer, so that buffer is the entire partition.
+    fn entire_partition_buffer(
+        &mut self,
+        partition: &CStr,
+        part_str: &str,
+    ) -> IoResult<Option<&'a [u8]>> {
+        let Ok(pos) = self.get_preloaded_pos(partition) else {
+            return Ok(None);
+        };
+        self.query_buffer(pos)?;
+        let PartitionBufferState::Loaded(data) = self.preloaded_partitions[pos].1 else {
+            return Ok(None);
+        };
+        match self.partition_size(part_str) {
+            Ok(size) => Ok(data.get(..size.cast())),
+            Err(IoError::NoSuchPartition) => Ok(Some(data)),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Queries the buffer of `part` with `GblOps::get_partition_buffer()`.
@@ -427,6 +450,20 @@ impl<'a, 'b, 'c, 'p, T: GblOps<'p>> AvbOps<'a> for GblAvbOps<'a, 'b, 'c, T, T::R
         buffer: &mut [u8],
     ) -> IoResult<usize> {
         let part_str = cstr_to_str(partition, IoError::NoSuchPartition)?;
+
+        // libavb reads the AVB footer and the vbmeta embedded in a partition such as boot with this
+        // callback: `get_preloaded_partition()` has no offset, so libavb only uses it for whole
+        // images and dedicated vbmeta partitions. Serve these reads from the partition's preloaded
+        // buffer when it holds the entire partition. Querying the buffer may wait for the firmware
+        // to finish preloading the partition.
+        if let Some(data) = self.entire_partition_buffer(partition, part_str)? {
+            let read_range =
+                calculate_partition_read_range(data.len().into(), offset, buffer.len())?;
+            let read_size = read_range.len();
+            buffer[..read_size].copy_from_slice(&data[read_range]);
+            return Ok(read_size);
+        }
+
         let partition_size = self.partition_size(part_str)?;
         let read_range =
             calculate_partition_read_range(partition_size.into(), offset, buffer.len())?;
@@ -991,6 +1028,118 @@ mod test {
         assert_eq!(avb_ops.get_size_of_partition(part), Ok(data.len().try_into().unwrap()));
         assert_eq!(avb_ops.get_preloaded_partition(part, data.len()).unwrap(), data);
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn read_from_partition_preloaded() {
+        let part = c"test_part";
+        // Disk has zeroes so that reads from the preloaded buffer can be told apart.
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(part, vec![0u8; 512]);
+        let data = test_data(512);
+        let mut preloaded = [(part.to_str().unwrap(), PartitionBufferState::Loaded(&data[..]))];
+
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut avb_ops = GblAvbOps::new(&mut gbl_ops, None, &mut preloaded[..], false);
+
+        let mut out = [0u8; 4];
+        assert_eq!(avb_ops.read_from_partition(part, 1, &mut out[..]), Ok(4));
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(avb_ops.read_from_partition(part, -4, &mut out[..]), Ok(4));
+        assert_eq!(out, [0xFC, 0xFD, 0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn read_from_partition_preloaded_partial_reads_disk() {
+        let part = c"test_part";
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(part, test_data(512));
+        // Only the first half of the partition is preloaded.
+        let data = vec![0u8; 256];
+        let mut preloaded = [(part.to_str().unwrap(), PartitionBufferState::Loaded(&data[..]))];
+
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut avb_ops = GblAvbOps::new(&mut gbl_ops, None, &mut preloaded[..], false);
+
+        let mut out = [0u8; 4];
+        assert_eq!(avb_ops.read_from_partition(part, 1, &mut out[..]), Ok(4));
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(avb_ops.read_from_partition(part, -4, &mut out[..]), Ok(4));
+        assert_eq!(out, [0xFC, 0xFD, 0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn read_from_partition_preloaded_oversized() {
+        let part = c"test_part";
+        // Disk has zeroes so that reads from the preloaded buffer can be told apart.
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(part, vec![0u8; 512]);
+        // Buffer is larger than the 512-byte partition on disk.
+        let data = [test_data(512), vec![0xAA; 256]].concat();
+        let mut preloaded = [(part.to_str().unwrap(), PartitionBufferState::Loaded(&data[..]))];
+
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut avb_ops = GblAvbOps::new(&mut gbl_ops, None, &mut preloaded[..], false);
+
+        let mut out = [0u8; 4];
+        assert_eq!(avb_ops.read_from_partition(part, 1, &mut out[..]), Ok(4));
+        assert_eq!(out, [1, 2, 3, 4]);
+        // Negative offset resolves against the partition size (512), not the buffer length (768).
+        assert_eq!(avb_ops.read_from_partition(part, -4, &mut out[..]), Ok(4));
+        assert_eq!(out, [0xFC, 0xFD, 0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn read_from_partition_preloaded_virtual() {
+        let part = c"test_part";
+        let data = test_data(512);
+        let mut preloaded = [(part.to_str().unwrap(), PartitionBufferState::Loaded(&data[..]))];
+
+        let mut gbl_ops = FakeGblOps::new(&[]);
+        let mut avb_ops = GblAvbOps::new(&mut gbl_ops, None, &mut preloaded[..], false);
+
+        let mut out = [0u8; 4];
+        assert_eq!(avb_ops.read_from_partition(part, 1, &mut out[..]), Ok(4));
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(avb_ops.read_from_partition(part, -4, &mut out[..]), Ok(4));
+        assert_eq!(out, [0xFC, 0xFD, 0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn read_from_partition_preloaded_slotted() {
+        let mut storage = FakeGblOpsStorage::default();
+        // Disk has zeroes so that reads from the preloaded buffer can be told apart.
+        storage.add_raw_device(c"test_part_a", vec![0u8; 512]);
+        let data = test_data(512);
+        let mut preloaded = [("test_part", PartitionBufferState::Loaded(&data[..]))];
+
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut avb_ops =
+            GblAvbOps::new(&mut gbl_ops, Some(SlotIndex::A), &mut preloaded[..], false);
+
+        let mut out = [0u8; 4];
+        assert_eq!(avb_ops.read_from_partition(c"test_part_a", 1, &mut out[..]), Ok(4));
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(avb_ops.read_from_partition(c"test_part_a", -4, &mut out[..]), Ok(4));
+        assert_eq!(out, [0xFC, 0xFD, 0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn read_from_partition_designated_buffer_reads_disk() {
+        let part = c"test_part";
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(part, test_data(512));
+        // A designated buffer has not been loaded yet.
+        let mut designated = vec![0u8; 512];
+        let mut preloaded =
+            [(part.to_str().unwrap(), PartitionBufferState::ToLoad(&mut designated[..]))];
+
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut avb_ops = GblAvbOps::new(&mut gbl_ops, None, &mut preloaded[..], false);
+
+        let mut out = [0u8; 4];
+        assert_eq!(avb_ops.read_from_partition(part, -4, &mut out[..]), Ok(4));
+        assert_eq!(out, [0xFC, 0xFD, 0xFE, 0xFF]);
     }
 
     #[test]
