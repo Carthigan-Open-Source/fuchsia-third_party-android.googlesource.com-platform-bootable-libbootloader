@@ -14,25 +14,30 @@
  * limitations under the License.
  */
 
-//! Rust crate for parsing Android's super partition metadata, can be used
-//! to resolve dynamic partitions in android.
+//! Rust `no_std` library for parsing, validating, mutating, and serializing Android dynamic
+//! partition (`super`) metadata.
 
 #![no_std]
 
+extern crate alloc;
+
+mod builder;
 mod parser;
+mod serializer;
 mod validation;
 
 use core::fmt::{Display, Formatter};
 use zerocopy::IntoBytes;
 
+pub use builder::MetadataBuilder;
 pub use liblp_bindgen::{
     LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader,
     LpMetadataPartition, LpMetadataPartitionGroup, LpMetadataTableDescriptor,
-    LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE,
-    LP_METADATA_HEADER_MAGIC, LP_METADATA_MAJOR_VERSION, LP_METADATA_MINOR_VERSION_MAX,
-    LP_PARTITION_ATTRIBUTE_MASK, LP_PARTITION_ATTR_DYNDATA, LP_PARTITION_ATTR_READONLY,
-    LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR,
-    LP_TARGET_TYPE_ZERO,
+    LP_BLOCK_DEVICE_SLOT_SUFFIXED, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, LP_METADATA_GEOMETRY_MAGIC,
+    LP_METADATA_GEOMETRY_SIZE, LP_METADATA_HEADER_MAGIC, LP_METADATA_MAJOR_VERSION,
+    LP_METADATA_MINOR_VERSION_MAX, LP_PARTITION_ATTRIBUTE_MASK, LP_PARTITION_ATTR_DYNDATA,
+    LP_PARTITION_ATTR_READONLY, LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES,
+    LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR, LP_TARGET_TYPE_ZERO,
 };
 pub use parser::{
     parse, parse_geometry, parse_geometry_pair, parse_metadata, verify_geometry, verify_metadata,
@@ -41,6 +46,9 @@ pub use parser::{
 
 /// Default GPT partition name holding logical partition metadata and extents.
 pub const SUPER_PARTITION_NAME: &str = "super";
+
+/// Maximum length in bytes of a NUL-padded LP metadata partition/group/block-device name.
+pub const LP_MAX_NAME_LEN: usize = 36;
 
 pub(crate) const SECTOR_BYTES: u64 = LP_SECTOR_SIZE as u64;
 
@@ -58,10 +66,10 @@ pub fn get_total_metadata_size(metadata_max_size: u32, max_slots: u32) -> Result
     u64::from(LP_PARTITION_RESERVED_BYTES).checked_add(doubled).ok_or(LiblpError::InvalidHeader)
 }
 
-/// Possible errors when parsing super partition metadata
-#[derive(Debug, PartialEq)]
+/// Possible errors when parsing, mutating, or serializing super partition metadata.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LiblpError {
-    /// Input bytes buffer is too small
+    /// Input or output bytes buffer is too small.
     BufferTooSmall,
     /// Invalid magic bytes in header
     InvalidMagic,
@@ -75,6 +83,10 @@ pub enum LiblpError {
     InvalidSlot,
     /// Metadata tables contain invalid descriptors, references, extents, or flags.
     InvalidTable,
+    /// A partition group's `maximum_size` or `metadata_max_size` would be exceeded.
+    InsufficientSpace,
+    /// Heap allocation failed while building or serializing metadata.
+    OutOfMemory,
     /// Integer overflow occurred while computing offsets, sector counts, or sizes.
     ArithmeticOverflow,
 }
@@ -89,6 +101,8 @@ impl Display for LiblpError {
             Self::InvalidChecksum => "LP metadata checksum mismatch",
             Self::InvalidSlot => "Invalid LP metadata slot",
             Self::InvalidTable => "Invalid LP metadata table",
+            Self::InsufficientSpace => "Insufficient space in LP metadata or partition group",
+            Self::OutOfMemory => "Out of memory",
             Self::ArithmeticOverflow => "Arithmetic overflow in LP metadata",
         };
         f.write_str(msg)
@@ -183,7 +197,7 @@ pub fn get_backup_metadata_offset(
 
 /// Trait for sha256 hashing in liblp. Users of liblp can choose their
 /// own vendors. The init/update/final sequence will be called multiple
-/// times during parsing.
+/// times during parsing and serialization.
 pub trait HashOps {
     /// Initialize sha256 context, called before any update/final calls
     fn sha256_init(&mut self);

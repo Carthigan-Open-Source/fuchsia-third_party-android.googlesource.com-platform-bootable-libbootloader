@@ -22,8 +22,9 @@ use liblp::{
     get_backup_geometry_offset, get_backup_metadata_offset, get_primary_geometry_offset,
     get_primary_metadata_offset, get_total_metadata_size, HashOps, LpMetadataBlockDevice,
     LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader, LpMetadataPartition,
-    LpMetadataPartitionGroup, LpMetadataTableDescriptor, LP_METADATA_GEOMETRY_MAGIC,
-    LP_METADATA_HEADER_MAGIC, LP_METADATA_MAJOR_VERSION, LP_METADATA_MINOR_VERSION_MAX,
+    LpMetadataPartitionGroup, LpMetadataTableDescriptor, LP_MAX_NAME_LEN,
+    LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_HEADER_MAGIC, LP_METADATA_MAJOR_VERSION,
+    LP_METADATA_MINOR_VERSION_MAX,
 };
 use zerocopy::IntoBytes;
 
@@ -34,9 +35,9 @@ pub fn sha256(hasher: &mut impl HashOps, data: &[u8]) -> [u8; 32] {
     hasher.sha256_final()
 }
 
-/// Encodes `name` into the fixed 36-byte NUL-padded name field used by LP tables.
-pub fn fixed_name(name: &str) -> [core::ffi::c_char; 36] {
-    let mut out = [0 as core::ffi::c_char; 36];
+/// Encodes `name` into the fixed NUL-padded name field used by LP tables.
+pub fn fixed_name(name: &str) -> [core::ffi::c_char; LP_MAX_NAME_LEN] {
+    let mut out = [0 as core::ffi::c_char; LP_MAX_NAME_LEN];
     out.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
     out
 }

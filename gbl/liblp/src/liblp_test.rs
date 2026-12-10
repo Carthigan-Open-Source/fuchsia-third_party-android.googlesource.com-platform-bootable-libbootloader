@@ -20,6 +20,7 @@
 extern crate avb_sysdeps;
 extern crate boringssl_sysdeps;
 
+mod builder_test;
 mod parser_test;
 
 use avb_bindgen::{avb_sha256_final, avb_sha256_init, avb_sha256_update, AvbSHA256Ctx};

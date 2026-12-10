@@ -234,7 +234,9 @@ where
 /// - every `LP_TARGET_TYPE_LINEAR` extent references an existing block device.
 ///
 /// Like Android `liblp`'s `reader.cpp`, this does not check names, `LINEAR` extent sector bounds,
-/// `ZERO` extent target data, or extent target types.
+/// `ZERO` extent target data, or extent target types. [`crate::MetadataBuilder::from_metadata`]
+/// rejects invalid names, out-of-bounds or overlapping `LINEAR` extents, and unknown target
+/// types, and export writes `ZERO` extents with zeroed target data.
 fn build_and_validate_metadata<'a>(
     geometry: LpMetadataGeometry,
     raw: ParseMetadataResult<'a>,
