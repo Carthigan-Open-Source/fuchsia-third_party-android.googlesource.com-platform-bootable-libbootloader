@@ -40,8 +40,8 @@ pub use liblp_bindgen::{
     LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR, LP_TARGET_TYPE_ZERO,
 };
 pub use parser::{
-    parse, parse_geometry, parse_geometry_pair, parse_metadata, verify_geometry, verify_metadata,
-    LpMetadata,
+    parse, parse_geometry, parse_geometry_pair, parse_metadata, parse_super_empty_image,
+    verify_geometry, verify_metadata, LpMetadata,
 };
 
 /// Default GPT partition name holding logical partition metadata and extents.
@@ -49,6 +49,9 @@ pub const SUPER_PARTITION_NAME: &str = "super";
 
 /// Default partition group name used when creating ungrouped logical partitions.
 pub const DEFAULT_GROUP_NAME: &str = "default";
+
+/// Partition group name reserved by Virtual A/B for copy-on-write snapshot partitions in `super`.
+pub const COW_GROUP_NAME: &str = "cow";
 
 /// Maximum length in bytes of a NUL-padded LP metadata partition/group/block-device name.
 pub const LP_MAX_NAME_LEN: usize = 36;
@@ -92,6 +95,8 @@ pub enum LiblpError {
     AlreadyExists,
     /// A caller-supplied partition name is empty, too long, or contains a NUL byte.
     InvalidName,
+    /// Old partitions cannot be imported into the new super layout (wipe needed).
+    IncompatibleLayout,
     /// A partition group's `maximum_size`, the free space on the block devices, or
     /// `metadata_max_size` would be exceeded.
     InsufficientSpace,
@@ -114,6 +119,9 @@ impl Display for LiblpError {
             Self::NotFound => "Logical partition not found",
             Self::AlreadyExists => "Partition already exists",
             Self::InvalidName => "Invalid LP partition name",
+            Self::IncompatibleLayout => {
+                "Old partitions are not compatible with the new super layout; wipe needed"
+            }
             Self::InsufficientSpace => "Insufficient space in LP metadata or partition group",
             Self::OutOfMemory => "Out of memory",
             Self::ArithmeticOverflow => "Arithmetic overflow in LP metadata",
@@ -126,6 +134,33 @@ impl Display for LiblpError {
 /// [`LP_MAX_NAME_LEN`] bytes, and free of interior NUL bytes.
 pub fn is_valid_partition_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= LP_MAX_NAME_LEN && !name.as_bytes().contains(&0)
+}
+
+/// An A/B slot, used to classify slot-suffixed partition names.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AbSlot {
+    /// Slot A (`"_a"`).
+    A,
+    /// Slot B (`"_b"`).
+    B,
+}
+
+impl AbSlot {
+    /// Returns the partition name suffix for this slot (`"_a"` or `"_b"`).
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::A => "_a",
+            Self::B => "_b",
+        }
+    }
+
+    /// Returns the other slot.
+    pub fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
 }
 
 /// Mirrors Android `liblp`'s `GetPartitionSlotSuffix`: returns `"_a"` or `"_b"` if `name` is

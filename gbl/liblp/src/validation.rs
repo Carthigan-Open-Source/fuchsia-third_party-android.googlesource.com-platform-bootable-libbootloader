@@ -220,9 +220,10 @@ pub(crate) fn validate_unique_names<'a, T>(
 }
 
 /// Filters `raw_exts` into an owned `Vec<LpMetadataExtent>`, dropping zero-sector extents and
-/// rejecting unknown `target_type` values with `LiblpError::InvalidTable`.
+/// rejecting unknown `target_type` values with `unknown_type_err`.
 pub(crate) fn collect_valid_extents(
     raw_exts: &[LpMetadataExtent],
+    unknown_type_err: LiblpError,
 ) -> Result<Vec<LpMetadataExtent>, LiblpError> {
     let mut exts = Vec::new();
     exts.try_reserve_exact(raw_exts.len()).map_err(|_| LiblpError::OutOfMemory)?;
@@ -232,7 +233,7 @@ pub(crate) fn collect_valid_extents(
         }
         match ext.target_type {
             LP_TARGET_TYPE_LINEAR | LP_TARGET_TYPE_ZERO => exts.push(ext),
-            _ => return Err(LiblpError::InvalidTable),
+            _ => return Err(unknown_type_err),
         }
     }
     Ok(exts)

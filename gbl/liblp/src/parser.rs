@@ -322,3 +322,16 @@ pub fn parse<'a>(
     let backup_slice = &tail[..core::cmp::min(tail.len(), max_size)];
     parse_metadata_slot(&geometry, backup_slice, hasher)
 }
+
+/// Parses a `super_empty.img` blob (geometry at offset 0, metadata at offset 4096), matching
+/// Android `liblp`'s `ReadFromImageBlob`.
+pub fn parse_super_empty_image<'a>(
+    blob: &'a [u8],
+    hasher: &mut impl HashOps,
+) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
+    let geom_size = LP_METADATA_GEOMETRY_SIZE as usize;
+    let geom_slice = blob.get(..geom_size).ok_or(LiblpError::BufferTooSmall)?;
+    let geometry = Ref::read(&parse_geometry_block(geom_slice, hasher)?);
+    let slot_buf = blob.get(geom_size..).ok_or(LiblpError::BufferTooSmall)?;
+    parse_metadata(&geometry, slot_buf, hasher)
+}

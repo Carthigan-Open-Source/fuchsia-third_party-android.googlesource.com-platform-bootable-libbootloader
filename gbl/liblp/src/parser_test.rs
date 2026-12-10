@@ -16,17 +16,18 @@
 
 //! Tests for parsing and verifying LP geometry and metadata.
 
-use crate::{AvbHashOps, TEST_DATA_PATH};
+use crate::{super_empty_image, AvbHashOps, TEST_DATA_PATH};
 use core::mem::size_of;
 use liblp::{
     block_device_partition_name, get_backup_geometry_offset, get_backup_metadata_offset,
     get_geometry_region_size, get_primary_geometry_offset, get_primary_metadata_offset, group_name,
-    parse, parse_geometry, parse_geometry_pair, parse_metadata, partition_name, LiblpError,
-    LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader,
-    LpMetadataPartition, LpMetadataPartitionGroup, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
-    LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_MINOR_VERSION_MAX, LP_PARTITION_ATTR_DYNDATA,
-    LP_PARTITION_ATTR_READONLY, LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES,
-    LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR, LP_TARGET_TYPE_ZERO, SUPER_PARTITION_NAME,
+    parse, parse_geometry, parse_geometry_pair, parse_metadata, parse_super_empty_image,
+    partition_name, LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry,
+    LpMetadataHeader, LpMetadataPartition, LpMetadataPartitionGroup, DEFAULT_GROUP_NAME,
+    LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE,
+    LP_METADATA_MINOR_VERSION_MAX, LP_PARTITION_ATTR_DYNDATA, LP_PARTITION_ATTR_READONLY,
+    LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR,
+    LP_TARGET_TYPE_ZERO, SUPER_PARTITION_NAME,
 };
 use liblp_testutils::{
     build_geometry, fixed_name, make_super_prefix, serialize_slot, sha256, write_slot,
@@ -688,4 +689,37 @@ fn parser_enforces_metadata_max_size_bounds() {
     let raw = serialize_slot(&mut hasher, 0, &parts, &[], &groups, &bdevs);
     assert!(raw.len() > 512 && raw.len() - size_of::<LpMetadataHeader>() <= 512);
     assert_eq!(parse_metadata(&geom, &raw, &mut hasher), Err(LiblpError::InvalidHeader));
+}
+
+#[test]
+fn parse_super_empty_image_rejects_malformed_blobs() {
+    let mut hasher = AvbHashOps::default();
+    let geom = build_geometry(&mut hasher, 8192, 2, 4096);
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector: 256,
+        alignment: 4096,
+        alignment_offset: 0,
+        size: 2 * 1024 * 1024,
+        partition_name: fixed_name(SUPER_PARTITION_NAME),
+        flags: 0,
+    }];
+    let groups = [LpMetadataPartitionGroup {
+        name: fixed_name(DEFAULT_GROUP_NAME),
+        flags: 0,
+        maximum_size: 0,
+    }];
+    let raw = serialize_slot(&mut hasher, 0, &[], &[], &groups, &bdevs);
+    let super_empty = super_empty_image(&geom, &raw);
+    assert!(parse_super_empty_image(&super_empty, &mut hasher).is_ok(), "baseline must parse");
+
+    assert_eq!(
+        parse_super_empty_image(&super_empty[..16], &mut hasher),
+        Err(LiblpError::BufferTooSmall)
+    );
+    let mut bad_geom_blob = super_empty.clone();
+    bad_geom_blob[0] ^= 0xff;
+    assert_eq!(parse_super_empty_image(&bad_geom_blob, &mut hasher), Err(LiblpError::InvalidMagic));
+    let mut bad_slot_blob = super_empty.clone();
+    bad_slot_blob[LP_METADATA_GEOMETRY_SIZE as usize] ^= 0xff;
+    assert_eq!(parse_super_empty_image(&bad_slot_blob, &mut hasher), Err(LiblpError::InvalidMagic));
 }

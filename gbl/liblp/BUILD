@@ -79,6 +79,7 @@ rust_library(
 rust_library(
     name = "liblp",
     srcs = [
+        "src/builder/import.rs",
         "src/builder/mod.rs",
         "src/builder/resize.rs",
         "src/liblp.rs",
@@ -109,6 +110,7 @@ rust_test(
     size = "small",
     srcs = [
         "src/builder_test.rs",
+        "src/import_test.rs",
         "src/liblp_test.rs",
         "src/parser_test.rs",
         "src/resize_test.rs",

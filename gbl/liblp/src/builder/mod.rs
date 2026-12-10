@@ -34,6 +34,7 @@ use crate::{
     SECTOR_BYTES,
 };
 
+mod import;
 mod resize;
 
 /// Clones `src` into an owned `Vec<T>`, returning `LiblpError::OutOfMemory` on allocation failure.
@@ -149,7 +150,8 @@ impl MetadataBuilder {
             .try_reserve_exact(metadata.partitions.len())
             .map_err(|_| LiblpError::OutOfMemory)?;
         for part in metadata.partitions.iter() {
-            let exts = collect_valid_extents(metadata.partition_extents(part)?)?;
+            let exts =
+                collect_valid_extents(metadata.partition_extents(part)?, LiblpError::InvalidTable)?;
             partitions.push(PartitionEntry {
                 name: part.name,
                 attributes: part.attributes,
@@ -248,6 +250,28 @@ impl MetadataBuilder {
             return true;
         }
         false
+    }
+
+    /// Fallibly clones `self`, returning `LiblpError::OutOfMemory` on allocation failure.
+    fn try_clone(&self) -> Result<Self, LiblpError> {
+        let mut partitions = Vec::new();
+        partitions.try_reserve_exact(self.partitions.len()).map_err(|_| LiblpError::OutOfMemory)?;
+        for part in &self.partitions {
+            partitions.push(PartitionEntry {
+                name: part.name,
+                attributes: part.attributes,
+                group_index: part.group_index,
+                extents: try_clone_slice(&part.extents)?,
+            });
+        }
+        Ok(Self {
+            geometry: self.geometry,
+            header_flags: self.header_flags,
+            partitions,
+            groups: try_clone_slice(&self.groups)?,
+            block_devices: try_clone_slice(&self.block_devices)?,
+            is_ab_device: self.is_ab_device,
+        })
     }
 
     /// Serializes this builder into a v10.2 LP metadata slot inside `out_slot`.
