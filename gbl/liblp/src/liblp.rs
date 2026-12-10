@@ -19,16 +19,20 @@
 
 #![no_std]
 
-use core::fmt::{Display, Formatter};
-use zerocopy::{ByteSlice, FromBytes, Immutable, IntoBytes, Ref};
+use core::{
+    fmt::{Display, Formatter},
+    mem::size_of,
+};
+use zerocopy::{ByteSlice, FromBytes, Immutable, IntoBytes, KnownLayout, Ref};
 
 pub use liblp_bindgen::{
     LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader,
     LpMetadataPartition, LpMetadataPartitionGroup, LpMetadataTableDescriptor,
     LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE,
     LP_METADATA_HEADER_MAGIC, LP_METADATA_MAJOR_VERSION, LP_METADATA_MINOR_VERSION_MAX,
-    LP_PARTITION_ATTR_READONLY, LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES,
-    LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR,
+    LP_PARTITION_ATTRIBUTE_MASK, LP_PARTITION_ATTR_DYNDATA, LP_PARTITION_ATTR_READONLY,
+    LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR,
+    LP_TARGET_TYPE_ZERO,
 };
 
 /// Default GPT partition name holding logical partition metadata and extents.
@@ -36,18 +40,18 @@ pub const SUPER_PARTITION_NAME: &str = "super";
 
 pub(crate) const SECTOR_BYTES: u64 = LP_SECTOR_SIZE as u64;
 
-/// Calculates the total size of metadata area in the super partition.
-/// This function may overflow, in which case the program may panic,
-/// depending on the compiler settings.
-/// # Arguments
-/// * `metadata_max_size` - The maximum size of a single metadata slot. Usually 65536, obtained from
-///   super partition's geometry structure.
-/// * `max_slots` - The maximum number of metadata slots. Usually 3. Obtained from super partition's
-///   geometry structure.
-/// # Returns
-/// The total size of metadata area in bytes.
-pub fn get_total_metadata_size(metadata_max_size: u32, max_slots: u32) -> u32 {
-    LP_PARTITION_RESERVED_BYTES + (LP_METADATA_GEOMETRY_SIZE + metadata_max_size * max_slots) * 2
+/// Calculates the total size of the metadata area at the start of `super`.
+///
+/// Returns `LiblpError::InvalidHeader` if the size overflows.
+pub fn get_total_metadata_size(metadata_max_size: u32, max_slots: u32) -> Result<u64, LiblpError> {
+    let slots_bytes = u64::from(metadata_max_size)
+        .checked_mul(u64::from(max_slots))
+        .ok_or(LiblpError::InvalidHeader)?;
+    let copy_bytes = u64::from(LP_METADATA_GEOMETRY_SIZE)
+        .checked_add(slots_bytes)
+        .ok_or(LiblpError::InvalidHeader)?;
+    let doubled = copy_bytes.checked_mul(2).ok_or(LiblpError::InvalidHeader)?;
+    u64::from(LP_PARTITION_RESERVED_BYTES).checked_add(doubled).ok_or(LiblpError::InvalidHeader)
 }
 
 /// Represents the parsed metadata of a super partition.
@@ -119,8 +123,10 @@ pub enum LiblpError {
     BufferTooSmall,
     /// Invalid magic bytes in header
     InvalidMagic,
-    /// Header contains invalid data
+    /// Header or geometry contains invalid data
     InvalidHeader,
+    /// Metadata version is not supported (GBL requires v10.2).
+    UnsupportedVersion,
     /// Checksum verification failed
     InvalidChecksum,
     /// Requested `slot_number` exceeds `geometry.metadata_slot_count`.
@@ -137,6 +143,7 @@ impl Display for LiblpError {
             Self::BufferTooSmall => "LP metadata buffer too small",
             Self::InvalidMagic => "Invalid LP metadata magic",
             Self::InvalidHeader => "Invalid LP metadata header",
+            Self::UnsupportedVersion => "Unsupported LP metadata version",
             Self::InvalidChecksum => "LP metadata checksum mismatch",
             Self::InvalidSlot => "Invalid LP metadata slot",
             Self::InvalidTable => "Invalid LP metadata table",
@@ -245,7 +252,21 @@ fn sha256_bytes(data: &[u8], hasher: &mut impl HashOps) -> [u8; 32] {
     hasher.sha256_final()
 }
 
-/// Verifies the geometry structure's magic, size, and checksum
+/// Validates geometry fields matching Android `liblp` `ParseGeometry`: `metadata_slot_count`
+/// must be non-zero, `metadata_max_size` must be a multiple of `LP_SECTOR_SIZE`, and the total
+/// metadata region must not overflow 64 bits. `logical_block_size` is intentionally not checked
+/// at parse time.
+fn validate_geometry_limits(geometry: &LpMetadataGeometry) -> Result<(), LiblpError> {
+    if geometry.metadata_slot_count == 0
+        || !geometry.metadata_max_size.is_multiple_of(LP_SECTOR_SIZE)
+    {
+        return Err(LiblpError::InvalidHeader);
+    }
+    let _ = get_total_metadata_size(geometry.metadata_max_size, geometry.metadata_slot_count)?;
+    Ok(())
+}
+
+/// Verifies the geometry structure's magic, size, and checksum.
 pub fn verify_geometry<T: ByteSlice>(
     geometry: Ref<T, LpMetadataGeometry>,
     hasher: &mut impl HashOps,
@@ -253,20 +274,19 @@ pub fn verify_geometry<T: ByteSlice>(
     if geometry.magic != LP_METADATA_GEOMETRY_MAGIC {
         return Err(LiblpError::InvalidMagic);
     }
-    if geometry.struct_size as usize != core::mem::size_of::<LpMetadataGeometry>() {
+    if geometry.struct_size as usize != size_of::<LpMetadataGeometry>() {
         return Err(LiblpError::InvalidHeader);
     }
     let mut geometry_verify = Ref::read(&geometry);
     geometry_verify.checksum.fill(0);
-    let bytes = geometry_verify.as_bytes();
-    let digest = sha256_bytes(bytes, hasher);
+    let digest = sha256_bytes(geometry_verify.as_bytes(), hasher);
     if geometry.checksum != digest {
         return Err(LiblpError::InvalidChecksum);
     }
-    Ok(())
+    validate_geometry_limits(&geometry_verify)
 }
 
-/// Verifies the metadata structure's magic, size, and checksum
+/// Verifies the metadata header's magic, version, size, and checksum.
 pub fn verify_metadata<T: ByteSlice>(
     metadata: Ref<T, LpMetadataHeader>,
     hasher: &mut impl HashOps,
@@ -274,13 +294,17 @@ pub fn verify_metadata<T: ByteSlice>(
     if metadata.magic != LP_METADATA_HEADER_MAGIC {
         return Err(LiblpError::InvalidMagic);
     }
-    if metadata.header_size as usize != core::mem::size_of::<LpMetadataHeader>() {
+    if u32::from(metadata.major_version) != LP_METADATA_MAJOR_VERSION
+        || u32::from(metadata.minor_version) != LP_METADATA_MINOR_VERSION_MAX
+    {
+        return Err(LiblpError::UnsupportedVersion);
+    }
+    if metadata.header_size as usize != size_of::<LpMetadataHeader>() {
         return Err(LiblpError::InvalidHeader);
     }
     let mut metadata_verify = Ref::read(&metadata);
     metadata_verify.header_checksum.fill(0);
-    let bytes: &[u8; core::mem::size_of::<LpMetadataHeader>()] =
-        zerocopy::transmute_ref!(&metadata_verify);
+    let bytes: &[u8; size_of::<LpMetadataHeader>()] = zerocopy::transmute_ref!(&metadata_verify);
     let digest = sha256_bytes(bytes, hasher);
     if metadata.header_checksum != digest {
         return Err(LiblpError::InvalidChecksum);
@@ -321,22 +345,28 @@ pub struct ParseMetadataResult<'a> {
     pub table_buffer: &'a [u8],
 }
 
-/// Verifies the table checksum against the metadata
-fn verify_table_checksum<'a>(
-    buffer: &'a [u8],
-    metadata: Ref<&'a [u8], LpMetadataHeader>,
-    metadata_offset: usize,
+fn parse_header<'a>(
+    slot_buffer: &'a [u8],
+    metadata_max_size: u32,
     hasher: &mut impl HashOps,
-) -> Result<&'a [u8], LiblpError> {
-    let table_start = metadata_offset + metadata.header_size as usize;
-    let table_data = buffer
-        .get(table_start..table_start + metadata.tables_size as usize)
-        .ok_or(LiblpError::BufferTooSmall)?;
-    let digest = sha256_bytes(table_data, hasher);
-    if digest != metadata.tables_checksum {
+) -> Result<ParseMetadataResult<'a>, LiblpError> {
+    let (header, _) = Ref::<_, LpMetadataHeader>::from_prefix(slot_buffer)
+        .map_err(|_| LiblpError::BufferTooSmall)?;
+    verify_metadata(header, hasher)?;
+    let header_size = size_of::<LpMetadataHeader>();
+    let tables_size = usize::try_from(header.tables_size).map_err(|_| LiblpError::InvalidHeader)?;
+    let max_size = usize::try_from(metadata_max_size).map_err(|_| LiblpError::InvalidHeader)?;
+    let total_size = header_size.checked_add(tables_size).ok_or(LiblpError::InvalidHeader)?;
+    if tables_size > max_size {
+        return Err(LiblpError::InvalidHeader);
+    }
+    let table_buffer =
+        slot_buffer.get(header_size..total_size).ok_or(LiblpError::BufferTooSmall)?;
+    let digest = sha256_bytes(table_buffer, hasher);
+    if digest != header.tables_checksum {
         return Err(LiblpError::InvalidChecksum);
     }
-    Ok(table_data)
+    Ok(ParseMetadataResult { metadata: header, table_buffer })
 }
 
 /// Parses metadata slot `slot_number` from a buffer starting at byte 0 of `super`.
@@ -351,38 +381,92 @@ pub fn parse_metadata<'a>(
 ) -> Result<ParseMetadataResult<'a>, LiblpError> {
     let primary_offset = get_primary_metadata_offset(geometry, slot_number)?;
     let backup_offset = get_backup_metadata_offset(geometry, slot_number)?;
-    let mut try_parse = |offset: usize| {
-        let (metadata, _) = Ref::<_, LpMetadataHeader>::from_prefix(
-            buffer.get(offset..).ok_or(LiblpError::BufferTooSmall)?,
-        )
-        .map_err(|_| LiblpError::BufferTooSmall)?;
-        verify_metadata(metadata, hasher)?;
-        let table_buffer = verify_table_checksum(buffer, metadata, offset, hasher)?;
-        Ok(ParseMetadataResult { metadata, table_buffer })
+    let try_at = |offset: usize, h: &mut _| -> Result<ParseMetadataResult<'a>, LiblpError> {
+        let slice = buffer.get(offset..).ok_or(LiblpError::BufferTooSmall)?;
+        parse_header(slice, geometry.metadata_max_size, h)
     };
-    try_parse(primary_offset).or_else(|_| try_parse(backup_offset))
+    try_at(primary_offset, hasher).or_else(|_| try_at(backup_offset, hasher))
 }
 
-fn parse_table<'a, T>(
-    all_tables: &'a [u8],
-    desc: &LpMetadataTableDescriptor,
-) -> Result<Ref<&'a [u8], [T]>, LiblpError>
+fn parse_table<T>(
+    all_tables: &[u8],
+    desc: LpMetadataTableDescriptor,
+) -> Result<Ref<&[u8], [T]>, LiblpError>
 where
-    T: FromBytes,
-    T: Immutable,
+    T: FromBytes + Immutable + KnownLayout,
 {
-    let table_data = all_tables.get(desc.offset as usize..).ok_or(LiblpError::BufferTooSmall)?;
-    let (table, _) = Ref::<_, [T]>::from_prefix_with_elems(table_data, desc.num_entries as usize)
-        .map_err(|_| LiblpError::BufferTooSmall)?;
+    if usize::try_from(desc.entry_size).ok() != Some(size_of::<T>()) {
+        return Err(LiblpError::InvalidTable);
+    }
+    let offset = usize::try_from(desc.offset).map_err(|_| LiblpError::InvalidTable)?;
+    let count = usize::try_from(desc.num_entries).map_err(|_| LiblpError::InvalidTable)?;
+    let table_data = all_tables.get(offset..).ok_or(LiblpError::InvalidTable)?;
+    let (table, _) = Ref::<_, [T]>::from_prefix_with_elems(table_data, count)
+        .map_err(|_| LiblpError::InvalidTable)?;
     Ok(table)
 }
 
-/// Maximum supported slots and metadata size for validation
-/// We really only need 2 slots, but typical super partitions have 3 slots.
-pub const MAX_SUPPORTED_SLOTS: u32 = 3;
-/// The limits are chosen to match typical super partition layouts.
-/// These limits can be increased, just uses more memory during parsing.
-pub const MAX_SUPPORTED_METADATA_SIZE: u32 = 128 * 1024; // 128KB
+/// Builds an [`LpMetadata`] view over `raw.table_buffer` and checks that:
+///
+/// - each table descriptor's `entry_size` matches its struct and the table lies within the
+///   tables buffer;
+/// - there is at least one block device, and the metadata region fits before the `super` block
+///   device's `first_logical_sector`;
+/// - partition attributes only use known `LP_PARTITION_ATTR_*` bits, and each partition's
+///   extent range and group index lie within the extent and group tables;
+/// - every `LP_TARGET_TYPE_LINEAR` extent references an existing block device.
+///
+/// Like Android `liblp`'s `reader.cpp`, this does not check names, `LINEAR` extent sector bounds,
+/// `ZERO` extent target data, or extent target types.
+fn build_and_validate_metadata<'a>(
+    geometry: Ref<&'a [u8], LpMetadataGeometry>,
+    raw: ParseMetadataResult<'a>,
+) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
+    let header = raw.metadata;
+    let table_buffer = raw.table_buffer;
+
+    let partitions: Ref<_, [LpMetadataPartition]> = parse_table(table_buffer, header.partitions)?;
+    let extents: Ref<_, [LpMetadataExtent]> = parse_table(table_buffer, header.extents)?;
+    let groups: Ref<_, [LpMetadataPartitionGroup]> = parse_table(table_buffer, header.groups)?;
+    let block_devices: Ref<_, [LpMetadataBlockDevice]> =
+        parse_table(table_buffer, header.block_devices)?;
+
+    let super_device = block_devices.first().ok_or(LiblpError::InvalidTable)?;
+    let metadata_region =
+        get_total_metadata_size(geometry.metadata_max_size, geometry.metadata_slot_count)?;
+    let first_logical_byte = super_device
+        .first_logical_sector
+        .checked_mul(SECTOR_BYTES)
+        .ok_or(LiblpError::InvalidTable)?;
+    if metadata_region > first_logical_byte {
+        return Err(LiblpError::InvalidTable);
+    }
+
+    for part in partitions.iter() {
+        if (part.attributes & !LP_PARTITION_ATTRIBUTE_MASK) != 0 {
+            return Err(LiblpError::InvalidTable);
+        }
+        let ext_end = part
+            .first_extent_index
+            .checked_add(part.num_extents)
+            .ok_or(LiblpError::InvalidTable)?;
+        if ext_end > header.extents.num_entries || part.group_index >= header.groups.num_entries {
+            return Err(LiblpError::InvalidTable);
+        }
+    }
+
+    for ext in extents.iter() {
+        if ext.target_type == LP_TARGET_TYPE_LINEAR {
+            let dev_idx =
+                usize::try_from(ext.target_source).map_err(|_| LiblpError::InvalidTable)?;
+            if dev_idx >= block_devices.len() {
+                return Err(LiblpError::InvalidTable);
+            }
+        }
+    }
+
+    Ok(LpMetadata { geometry, metadata: header, partitions, extents, groups, block_devices })
+}
 
 /// Parses LP metadata slot `slot_number` (falling back from primary to backup) from a buffer
 /// starting at byte 0 of `super`.
@@ -392,27 +476,6 @@ pub fn parse<'a>(
     hasher: &mut impl HashOps,
 ) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
     let geometry = parse_geometry(buffer, hasher)?;
-    if geometry.metadata_max_size == 0 || geometry.metadata_slot_count == 0 {
-        return Err(LiblpError::InvalidHeader);
-    }
-    if geometry.metadata_slot_count > MAX_SUPPORTED_SLOTS
-        || geometry.metadata_max_size > MAX_SUPPORTED_METADATA_SIZE
-    {
-        return Err(LiblpError::InvalidHeader);
-    }
-
-    let ParseMetadataResult { metadata, table_buffer } =
-        parse_metadata(buffer, &geometry, slot_number, hasher)?;
-
-    let partitions_desc = &metadata.partitions;
-    let partitions: Ref<_, [LpMetadataPartition]> = parse_table(table_buffer, partitions_desc)?;
-    let extents_desc = &metadata.extents;
-    let extents: Ref<_, [LpMetadataExtent]> = parse_table(table_buffer, extents_desc)?;
-
-    let groups_desc = &metadata.groups;
-    let groups: Ref<_, [LpMetadataPartitionGroup]> = parse_table(table_buffer, groups_desc)?;
-    let block_devices_desc = &metadata.block_devices;
-    let block_devices: Ref<_, [LpMetadataBlockDevice]> =
-        parse_table(table_buffer, block_devices_desc)?;
-    Ok(LpMetadata { geometry, metadata, partitions, extents, groups, block_devices })
+    let raw = parse_metadata(buffer, &geometry, slot_number, hasher)?;
+    build_and_validate_metadata(geometry, raw)
 }

@@ -143,7 +143,8 @@ pub fn write_slot(super_buf: &mut [u8], geom: &LpMetadataGeometry, slot: u32, da
 /// Allocates a zeroed buffer covering the whole metadata region described by `geom` with both
 /// geometry copies written.
 pub fn make_super_prefix(geom: &LpMetadataGeometry) -> Vec<u8> {
-    let total = get_total_metadata_size(geom.metadata_max_size, geom.metadata_slot_count) as usize;
+    let total =
+        get_total_metadata_size(geom.metadata_max_size, geom.metadata_slot_count).unwrap() as usize;
     let mut buf = vec![0u8; total];
     write_geometry(&mut buf, geom);
     buf

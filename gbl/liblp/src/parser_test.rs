@@ -17,16 +17,31 @@
 //! Tests for parsing and verifying LP geometry and metadata.
 
 use crate::{AvbHashOps, TEST_DATA_PATH};
+use core::mem::size_of;
 use liblp::{
-    block_device_partition_name, get_backup_metadata_offset, get_primary_metadata_offset,
-    group_name, parse, parse_geometry, partition_name, LiblpError, LpMetadataBlockDevice,
-    LpMetadataExtent, LpMetadataGeometry, LpMetadataPartition, LpMetadataPartitionGroup,
-    LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, LP_METADATA_GEOMETRY_MAGIC, LP_PARTITION_ATTR_READONLY,
-    LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR,
-    SUPER_PARTITION_NAME,
+    block_device_partition_name, get_backup_metadata_offset, get_primary_geometry_offset,
+    get_primary_metadata_offset, group_name, parse, parse_geometry, partition_name, LiblpError,
+    LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader,
+    LpMetadataPartition, LpMetadataPartitionGroup, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
+    LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_MINOR_VERSION_MAX, LP_PARTITION_ATTR_DYNDATA,
+    LP_PARTITION_ATTR_READONLY, LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES,
+    LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR, LP_TARGET_TYPE_ZERO, SUPER_PARTITION_NAME,
 };
-use liblp_testutils::{build_geometry, fixed_name, make_super_prefix, serialize_slot, write_slot};
+use liblp_testutils::{
+    build_geometry, fixed_name, make_super_prefix, serialize_slot, sha256, write_slot,
+};
 use std::fs;
+use zerocopy::{FromBytes, IntoBytes};
+
+/// Applies `edit` to the header of serialized metadata `slot` and recomputes its checksum.
+fn tamper_header(slot: &mut [u8], edit: impl FnOnce(&mut LpMetadataHeader)) {
+    let (hdr, _) = LpMetadataHeader::mut_from_prefix(slot).unwrap();
+    edit(hdr);
+    hdr.header_checksum = [0u8; 32];
+    let digest =
+        sha256(&mut AvbHashOps::default(), &hdr.as_bytes()[..size_of::<LpMetadataHeader>()]);
+    hdr.header_checksum = digest;
+}
 
 #[test]
 fn buffer_too_small_for_version() {
@@ -260,4 +275,252 @@ fn metadata_offsets_reject_out_of_bounds_slot() {
     }
     assert_eq!(get_primary_metadata_offset(&geom, 1), Ok(4096 + 2 * 4096 + 65536));
     assert_eq!(get_backup_metadata_offset(&geom, 0), Ok(4096 + 2 * 4096 + 2 * 65536));
+}
+
+#[test]
+fn parse_rejects_non_v10_2_headers() {
+    let mut hasher = AvbHashOps::default();
+    let geom = build_geometry(&mut hasher, 4096, 1, 4096);
+    let first_logical_sector = 128u64;
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector,
+        alignment: 4096,
+        alignment_offset: 0,
+        size: 4 * 1024 * 1024,
+        partition_name: fixed_name("super"),
+        flags: 0,
+    }];
+    let groups =
+        [LpMetadataPartitionGroup { name: fixed_name("default"), flags: 0, maximum_size: 0 }];
+    let parts = [LpMetadataPartition {
+        name: fixed_name("vendor_a"),
+        attributes: LP_PARTITION_ATTR_READONLY,
+        first_extent_index: 0,
+        num_extents: 1,
+        group_index: 0,
+    }];
+    let exts = [LpMetadataExtent {
+        num_sectors: 8,
+        target_type: LP_TARGET_TYPE_LINEAR,
+        target_data: first_logical_sector,
+        target_source: 0,
+    }];
+    let mut super_buf = make_super_prefix(&geom);
+
+    for minor in [0u16, 1, LP_METADATA_MINOR_VERSION_MAX as u16 + 1] {
+        let mut bad = serialize_slot(&mut hasher, 0, &parts, &exts, &groups, &bdevs);
+        tamper_header(&mut bad, |hdr| {
+            hdr.minor_version = minor;
+        });
+        write_slot(&mut super_buf, &geom, 0, &bad);
+        assert_eq!(parse(&super_buf, 0, &mut hasher), Err(LiblpError::UnsupportedVersion));
+    }
+
+    let mut bad_size = serialize_slot(&mut hasher, 0, &parts, &exts, &groups, &bdevs);
+    tamper_header(&mut bad_size, |hdr| {
+        hdr.header_size = 128;
+    });
+    write_slot(&mut super_buf, &geom, 0, &bad_size);
+    assert_eq!(parse(&super_buf, 0, &mut hasher), Err(LiblpError::InvalidHeader));
+}
+
+/// One-partition, one-extent v10.2 metadata used by the table validation tests.
+struct TableFixture {
+    geom: LpMetadataGeometry,
+    bdevs: [LpMetadataBlockDevice; 1],
+    groups: [LpMetadataPartitionGroup; 1],
+    parts: [LpMetadataPartition; 1],
+    exts: [LpMetadataExtent; 1],
+}
+
+impl TableFixture {
+    const FIRST_LOGICAL_SECTOR: u64 = 128;
+
+    fn new() -> Self {
+        Self {
+            geom: build_geometry(&mut AvbHashOps::default(), 4096, 1, 4096),
+            bdevs: [LpMetadataBlockDevice {
+                first_logical_sector: Self::FIRST_LOGICAL_SECTOR,
+                alignment: 4096,
+                alignment_offset: 0,
+                size: 1024 * 1024, // 2048 sectors
+                partition_name: fixed_name("super"),
+                flags: 0,
+            }],
+            groups: [LpMetadataPartitionGroup {
+                name: fixed_name("default"),
+                flags: 0,
+                maximum_size: 0,
+            }],
+            parts: [LpMetadataPartition {
+                name: fixed_name("system_a"),
+                attributes: LP_PARTITION_ATTR_READONLY,
+                first_extent_index: 0,
+                num_extents: 1,
+                group_index: 0,
+            }],
+            exts: [LpMetadataExtent {
+                num_sectors: 64,
+                target_type: LP_TARGET_TYPE_LINEAR,
+                target_data: Self::FIRST_LOGICAL_SECTOR,
+                target_source: 0,
+            }],
+        }
+    }
+
+    /// Serializes a slot with the fixture's groups and the given tables.
+    fn slot(
+        &self,
+        parts: &[LpMetadataPartition],
+        exts: &[LpMetadataExtent],
+        bdevs: &[LpMetadataBlockDevice],
+    ) -> Vec<u8> {
+        serialize_slot(&mut AvbHashOps::default(), 0, parts, exts, &self.groups, bdevs)
+    }
+
+    /// Serializes the unmodified fixture.
+    fn valid_slot(&self) -> Vec<u8> {
+        self.slot(&self.parts, &self.exts, &self.bdevs)
+    }
+
+    /// Serializes the fixture with partition entry 0 replaced by `edit(partition)`.
+    fn slot_with_partition(&self, edit: impl FnOnce(&mut LpMetadataPartition)) -> Vec<u8> {
+        let mut parts = self.parts;
+        edit(&mut parts[0]);
+        self.slot(&parts, &self.exts, &self.bdevs)
+    }
+
+    /// Serializes the fixture with extent 0 replaced by `edit(extent)`.
+    fn slot_with_extent(&self, edit: impl FnOnce(&mut LpMetadataExtent)) -> Vec<u8> {
+        let mut exts = self.exts;
+        edit(&mut exts[0]);
+        self.slot(&self.parts, &exts, &self.bdevs)
+    }
+}
+
+/// Parses `slot` as slot 0 of a `super` with geometry `geom`, returning the partition count.
+fn parse_slot(geom: &LpMetadataGeometry, slot: &[u8]) -> Result<usize, LiblpError> {
+    let mut super_buf = make_super_prefix(geom);
+    write_slot(&mut super_buf, geom, 0, slot);
+    parse(&super_buf, 0, &mut AvbHashOps::default()).map(|m| m.partitions.len())
+}
+
+#[test]
+fn parse_rejects_bad_table_descriptors() {
+    let f = TableFixture::new();
+    let valid = f.valid_slot();
+    assert_eq!(parse_slot(&f.geom, &valid), Ok(1), "baseline fixture must parse");
+
+    // Entry size must match the struct, and each table must lie inside `tables_size`.
+    for edit in [
+        |hdr: &mut LpMetadataHeader| hdr.partitions.entry_size += 1,
+        |hdr: &mut LpMetadataHeader| hdr.extents.num_entries = 1000,
+        |hdr: &mut LpMetadataHeader| hdr.groups.offset = u32::MAX,
+    ] {
+        let mut bad = valid.clone();
+        tamper_header(&mut bad, edit);
+        assert_eq!(parse_slot(&f.geom, &bad), Err(LiblpError::InvalidTable));
+    }
+    // `tables_size` itself must fit in the slot.
+    let mut bad = valid.clone();
+    tamper_header(&mut bad, |hdr| hdr.tables_size = f.geom.metadata_max_size + 1);
+    assert_eq!(parse_slot(&f.geom, &bad), Err(LiblpError::InvalidHeader));
+}
+
+#[test]
+fn parse_rejects_bad_partition_references_and_attributes() {
+    let f = TableFixture::new();
+    let past_extents = f.slot_with_partition(|p| p.num_extents = 2);
+    assert_eq!(parse_slot(&f.geom, &past_extents), Err(LiblpError::InvalidTable));
+    let missing_group = f.slot_with_partition(|p| p.group_index = 1);
+    assert_eq!(parse_slot(&f.geom, &missing_group), Err(LiblpError::InvalidTable));
+    let unknown_attr = f.slot_with_partition(|p| p.attributes = 1 << 31);
+    assert_eq!(parse_slot(&f.geom, &unknown_attr), Err(LiblpError::InvalidTable));
+}
+
+#[test]
+fn parse_accepts_v10_2_attributes_and_empty_names() {
+    let f = TableFixture::new();
+    let updated = f.slot_with_partition(|p| p.attributes |= LP_PARTITION_ATTR_UPDATED);
+    assert_eq!(parse_slot(&f.geom, &updated), Ok(1), "UPDATED is valid in v10.2");
+    let dyndata = f.slot_with_partition(|p| p.attributes |= LP_PARTITION_ATTR_DYNDATA);
+    assert_eq!(parse_slot(&f.geom, &dyndata), Ok(1), "DYNDATA is valid in v10.2");
+    // Like Android `reader.cpp`, names are only checked when they are used.
+    let empty_name = f.slot_with_partition(|p| p.name = fixed_name(""));
+    assert_eq!(parse_slot(&f.geom, &empty_name), Ok(1));
+}
+
+#[test]
+fn parse_rejects_linear_extent_on_missing_block_device() {
+    let f = TableFixture::new();
+    let slot = f.slot_with_extent(|e| e.target_source = 1);
+    assert_eq!(parse_slot(&f.geom, &slot), Err(LiblpError::InvalidTable));
+}
+
+#[test]
+fn parse_leaves_extent_ranges_and_types_to_users() {
+    // Like Android `reader.cpp`, out-of-bounds LINEAR sectors, ZERO target_data, and unknown
+    // target types are accepted at parse time and enforced where the extents are used.
+    let f = TableFixture::new();
+    let oob = f.slot_with_extent(|e| e.target_data = TableFixture::FIRST_LOGICAL_SECTOR - 1);
+    assert_eq!(parse_slot(&f.geom, &oob), Ok(1));
+    let zero = f.slot_with_extent(|e| {
+        *e = LpMetadataExtent {
+            num_sectors: 8,
+            target_type: LP_TARGET_TYPE_ZERO,
+            target_data: 64,
+            target_source: 0,
+        }
+    });
+    assert_eq!(parse_slot(&f.geom, &zero), Ok(1));
+    let unknown = f.slot_with_extent(|e| e.target_type = LP_TARGET_TYPE_ZERO + 1);
+    assert_eq!(parse_slot(&f.geom, &unknown), Ok(1));
+}
+
+#[test]
+fn parse_requires_super_block_device_after_metadata() {
+    let f = TableFixture::new();
+    let no_bdevs = f.slot(&f.parts, &f.exts, &[]);
+    assert_eq!(parse_slot(&f.geom, &no_bdevs), Err(LiblpError::InvalidTable));
+    // The metadata region must end before the first logical sector.
+    let mut bdevs = f.bdevs;
+    bdevs[0].first_logical_sector = 1; // 512 B, inside the metadata region
+    let overlapping = f.slot(&f.parts, &f.exts, &bdevs);
+    assert_eq!(parse_slot(&f.geom, &overlapping), Err(LiblpError::InvalidTable));
+}
+
+#[test]
+fn parse_checks_geometry_limits() {
+    let f = TableFixture::new();
+    let valid = f.valid_slot();
+    let mut hasher = AvbHashOps::default();
+    // `logical_block_size` is not validated at parse time.
+    let lbs_zero_geom = build_geometry(&mut hasher, 4096, 1, 0);
+    assert_eq!(parse_slot(&lbs_zero_geom, &valid), Ok(1));
+    // `metadata_max_size` must be a multiple of 512.
+    let bad_geom = build_geometry(&mut hasher, 4096 + 1, 1, 4096);
+    let mut super_buf = make_super_prefix(&bad_geom);
+    let p_off = LP_PARTITION_RESERVED_BYTES as usize + 2 * 4096;
+    super_buf[p_off..p_off + valid.len()].copy_from_slice(&valid);
+    assert_eq!(parse(&super_buf, 0, &mut hasher), Err(LiblpError::InvalidHeader));
+}
+
+#[test]
+fn parse_falls_back_to_backup_geometry_with_invalid_limits() {
+    // A primary geometry with a valid checksum over invalid limits (`metadata_slot_count == 0`)
+    // must not hide a valid backup geometry.
+    let f = TableFixture::new();
+    let mut hasher = AvbHashOps::default();
+    let mut super_buf = make_super_prefix(&f.geom);
+    write_slot(&mut super_buf, &f.geom, 0, &f.valid_slot());
+    let bad_primary = build_geometry(&mut hasher, 4096, 0, 4096);
+    let p_geom = get_primary_geometry_offset();
+    super_buf[p_geom..p_geom + size_of::<LpMetadataGeometry>()]
+        .copy_from_slice(bad_primary.as_bytes());
+    let recovered = parse(&super_buf, 0, &mut hasher)
+        .expect("primary geometry with invalid limits must fall back to valid backup geometry");
+    assert_eq!(
+        recovered.partition_size(recovered.find_partition("system_a").unwrap()).unwrap(),
+        32768
+    );
 }
