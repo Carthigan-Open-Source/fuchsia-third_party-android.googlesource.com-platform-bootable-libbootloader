@@ -78,7 +78,11 @@ rust_library(
 
 rust_library(
     name = "liblp",
-    srcs = ["src/liblp.rs"],
+    srcs = [
+        "src/liblp.rs",
+        "src/parser.rs",
+    ],
+    crate_root = "src/liblp.rs",
     deps = [
         ":liblp_bindgen",
         "@zerocopy",
