@@ -18,10 +18,10 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_char;
-use zerocopy::ByteSlice;
+use zerocopy::{ByteSlice, IntoBytes};
 
 use crate::{
-    block_device_partition_name, group_name,
+    block_device_partition_name, group_name, parse_name,
     parser::LpMetadata,
     partition_name,
     serializer::serialize_builder,
@@ -30,8 +30,10 @@ use crate::{
         validate_no_slot_suffixed_block_devices, validate_unique_names,
     },
     HashOps, LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry,
-    LpMetadataPartitionGroup, LP_MAX_NAME_LEN,
+    LpMetadataPartitionGroup, LP_MAX_NAME_LEN, LP_TARGET_TYPE_LINEAR, SECTOR_BYTES,
 };
+
+mod resize;
 
 /// Clones `src` into an owned `Vec<T>`, returning `LiblpError::OutOfMemory` on allocation failure.
 fn try_clone_slice<T: Copy>(src: &[T]) -> Result<Vec<T>, LiblpError> {
@@ -52,6 +54,52 @@ pub(crate) struct PartitionEntry {
     pub(crate) group_index: u32,
     /// Owned list of extents belonging to this partition.
     pub(crate) extents: Vec<LpMetadataExtent>,
+}
+
+impl PartitionEntry {
+    /// Returns the partition's UTF-8 name.
+    pub(crate) fn name_str(&self) -> Result<&str, LiblpError> {
+        parse_name(self.name.as_bytes())
+    }
+
+    /// Computes total size in bytes across all extents.
+    pub(crate) fn size_bytes(&self) -> Result<u64, LiblpError> {
+        let mut sectors = 0u64;
+        for ext in &self.extents {
+            sectors = sectors.checked_add(ext.num_sectors).ok_or(LiblpError::ArithmeticOverflow)?;
+        }
+        sectors.checked_mul(SECTOR_BYTES).ok_or(LiblpError::ArithmeticOverflow)
+    }
+
+    /// Computes bytes backed by `LP_TARGET_TYPE_LINEAR` extents on disk.
+    fn bytes_on_disk(&self) -> Result<u64, LiblpError> {
+        let mut sectors = 0u64;
+        for ext in &self.extents {
+            if ext.target_type == LP_TARGET_TYPE_LINEAR {
+                sectors =
+                    sectors.checked_add(ext.num_sectors).ok_or(LiblpError::ArithmeticOverflow)?;
+            }
+        }
+        sectors.checked_mul(SECTOR_BYTES).ok_or(LiblpError::ArithmeticOverflow)
+    }
+
+    /// Truncates this partition's extent list to `target_sectors`.
+    fn truncate_sectors(&mut self, target_sectors: u64) {
+        let mut kept = 0u64;
+        let mut new_len = 0usize;
+        for ext in &mut self.extents {
+            if kept >= target_sectors {
+                break;
+            }
+            let remain = target_sectors - kept;
+            if ext.num_sectors > remain {
+                ext.num_sectors = remain;
+            }
+            kept += ext.num_sectors;
+            new_len += 1;
+        }
+        self.extents.truncate(new_len);
+    }
 }
 
 /// Owned, mutable copy of a `super` metadata slot that can be serialized back with [`Self::export`].
@@ -100,6 +148,21 @@ impl MetadataBuilder {
             groups: try_clone_slice(&metadata.groups)?,
             block_devices: try_clone_slice(&metadata.block_devices)?,
         })
+    }
+
+    fn find_partition_index(&self, name: &str) -> Option<usize> {
+        self.partitions.iter().position(|p| p.name_str().ok() == Some(name))
+    }
+
+    fn group_bytes_on_disk(&self, group_index: u32) -> Result<u64, LiblpError> {
+        let mut total = 0u64;
+        for p in &self.partitions {
+            if p.group_index == group_index {
+                total =
+                    total.checked_add(p.bytes_on_disk()?).ok_or(LiblpError::ArithmeticOverflow)?;
+            }
+        }
+        Ok(total)
     }
 
     /// Serializes this builder into a v10.2 LP metadata slot inside `out_slot`.

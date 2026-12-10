@@ -27,6 +27,13 @@ use crate::{
     SECTOR_BYTES,
 };
 
+/// Half-open sector interval `[start, end)` on a single backing block device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SectorRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
 /// Half-open sector interval `[start, end)` tagged with its backing block device index.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DeviceSectorRange {

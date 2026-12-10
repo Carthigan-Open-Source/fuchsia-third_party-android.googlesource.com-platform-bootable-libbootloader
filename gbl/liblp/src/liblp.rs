@@ -83,7 +83,10 @@ pub enum LiblpError {
     InvalidSlot,
     /// Metadata tables contain invalid descriptors, references, extents, or flags.
     InvalidTable,
-    /// A partition group's `maximum_size` or `metadata_max_size` would be exceeded.
+    /// Target logical partition does not exist in metadata.
+    NotFound,
+    /// A partition group's `maximum_size`, the free space on the block devices, or
+    /// `metadata_max_size` would be exceeded.
     InsufficientSpace,
     /// Heap allocation failed while building or serializing metadata.
     OutOfMemory,
@@ -101,6 +104,7 @@ impl Display for LiblpError {
             Self::InvalidChecksum => "LP metadata checksum mismatch",
             Self::InvalidSlot => "Invalid LP metadata slot",
             Self::InvalidTable => "Invalid LP metadata table",
+            Self::NotFound => "Logical partition not found",
             Self::InsufficientSpace => "Insufficient space in LP metadata or partition group",
             Self::OutOfMemory => "Out of memory",
             Self::ArithmeticOverflow => "Arithmetic overflow in LP metadata",

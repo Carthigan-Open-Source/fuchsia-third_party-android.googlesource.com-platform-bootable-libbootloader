@@ -80,6 +80,7 @@ rust_library(
     name = "liblp",
     srcs = [
         "src/builder/mod.rs",
+        "src/builder/resize.rs",
         "src/liblp.rs",
         "src/parser.rs",
         "src/serializer.rs",
@@ -110,6 +111,8 @@ rust_test(
         "src/builder_test.rs",
         "src/liblp_test.rs",
         "src/parser_test.rs",
+        "src/resize_test.rs",
+        "src/serializer_test.rs",
     ],
     crate_root = "src/liblp_test.rs",
     data = ["@gbl//liblp/testdata"],

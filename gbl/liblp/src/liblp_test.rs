@@ -22,9 +22,24 @@ extern crate boringssl_sysdeps;
 
 mod builder_test;
 mod parser_test;
+mod resize_test;
+mod serializer_test;
 
 use avb_bindgen::{avb_sha256_final, avb_sha256_init, avb_sha256_update, AvbSHA256Ctx};
-use liblp::HashOps;
+use liblp::{HashOps, LiblpError, LpMetadata, MetadataBuilder};
+use zerocopy::ByteSlice;
+
+fn resize_partition<B: ByteSlice>(
+    m: &LpMetadata<B>,
+    name: &str,
+    sz: u64,
+    h: &mut impl HashOps,
+    out: &mut [u8],
+) -> Result<usize, LiblpError> {
+    let mut b = MetadataBuilder::from_metadata(m)?;
+    b.resize_partition(name, sz)?;
+    b.export(h, out)
+}
 
 #[derive(Default)]
 struct AvbHashOps {
