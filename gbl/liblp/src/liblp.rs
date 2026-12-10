@@ -113,6 +113,20 @@ impl Display for LiblpError {
     }
 }
 
+/// Mirrors Android `liblp`'s `GetPartitionSlotSuffix`: returns `"_a"` or `"_b"` if `name` is
+/// longer than two bytes and ends with it, otherwise `""`.
+pub(crate) fn partition_slot_suffix(name: &str) -> &'static str {
+    if name.len() <= 2 {
+        ""
+    } else if name.ends_with("_a") {
+        "_a"
+    } else if name.ends_with("_b") {
+        "_b"
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn parse_name(bytes: &[u8]) -> Result<&str, LiblpError> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let name = core::str::from_utf8(&bytes[..end]).map_err(|_| LiblpError::InvalidTable)?;

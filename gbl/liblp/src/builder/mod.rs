@@ -124,6 +124,8 @@ pub struct MetadataBuilder {
     pub(crate) partitions: Vec<PartitionEntry>,
     pub(crate) groups: Vec<LpMetadataPartitionGroup>,
     pub(crate) block_devices: Vec<LpMetadataBlockDevice>,
+    /// Whether the device uses A/B slots (Android `MetadataBuilder::IsABDevice()`).
+    pub(crate) is_ab_device: bool,
 }
 
 impl MetadataBuilder {
@@ -161,7 +163,14 @@ impl MetadataBuilder {
             partitions,
             groups: try_clone_slice(&metadata.groups)?,
             block_devices: try_clone_slice(&metadata.block_devices)?,
+            is_ab_device: false,
         })
+    }
+
+    /// Sets whether the device uses A/B slots, which Android `liblp` reads from
+    /// `ro.boot.slot_suffix` (`MetadataBuilder::IsABDevice()`). Defaults to `false`.
+    pub fn set_is_ab_device(&mut self, is_ab_device: bool) {
+        self.is_ab_device = is_ab_device;
     }
 
     /// Refreshes block device `index` from `info`, mirroring Android `liblp`'s

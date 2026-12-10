@@ -636,3 +636,62 @@ fn update_block_device_info_refreshes_alignment_used_by_resize() {
     assert_eq!({ exported.block_devices[0].alignment }, 1024 * 1024);
     assert_eq!({ exported.block_devices[0].alignment_offset }, 512);
 }
+
+#[test]
+fn resize_partition_places_b_partitions_in_second_half_of_super_on_ab_devices() {
+    let mut hasher = AvbHashOps::default();
+    let geom = build_geometry(&mut hasher, 8192, 2, 4096);
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector: 2048,
+        alignment: 1024 * 1024,
+        alignment_offset: 0,
+        size: 64 * 1024 * 1024, // 131072 sectors
+        partition_name: fixed_name(SUPER_PARTITION_NAME),
+        flags: 0,
+    }];
+    let groups =
+        [LpMetadataPartitionGroup { name: fixed_name("default"), flags: 0, maximum_size: 0 }];
+    let part = |name: &str| LpMetadataPartition {
+        name: fixed_name(name),
+        attributes: 0,
+        first_extent_index: 0,
+        num_extents: 0,
+        group_index: 0,
+    };
+    let parts = [part("vendor_b"), part("odm_a")];
+    let mut out = vec![0u8; 8192];
+    let extents_of = |out: &[u8], name: &str, hasher: &mut AvbHashOps| {
+        let m = parse_metadata(&geom, out, hasher).unwrap();
+        let p = m.find_partition(name).unwrap();
+        m.partition_extents(p)
+            .unwrap()
+            .iter()
+            .map(|e| (e.target_data, e.num_sectors))
+            .collect::<Vec<_>>()
+    };
+    let raw = serialize_slot(&mut hasher, 0, &parts, &[], &groups, &bdevs);
+    let m = parse_metadata(&geom, &raw, &mut hasher).unwrap();
+
+    // `PrioritizeSecondHalfOfSuper`: on a non-Virtual-A/B A/B device, `_b` partitions are
+    // allocated from the second half of `super` (midpoint 2048 + (131072 - 2048) / 2, aligned up
+    // to 1 MiB), while `_a` partitions keep using the first free space.
+    let mut b = MetadataBuilder::from_metadata(&m).unwrap();
+    b.set_is_ab_device(true);
+    b.resize_partition("vendor_b", 4096).unwrap();
+    b.resize_partition("odm_a", 4096).unwrap();
+    let w = b.export(&mut hasher, &mut out).unwrap();
+    assert_eq!(extents_of(&out[..w], "vendor_b", &mut hasher), [(67584, 8)]);
+    assert_eq!(extents_of(&out[..w], "odm_a", &mut hasher), [(2048, 8)]);
+
+    // Not on Virtual A/B devices, or on non-A/B devices.
+    let raw_vab =
+        serialize_slot(&mut hasher, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, &parts, &[], &groups, &bdevs);
+    let m_vab = parse_metadata(&geom, &raw_vab, &mut hasher).unwrap();
+    for (meta, is_ab) in [(&m_vab, true), (&m, false)] {
+        let mut b = MetadataBuilder::from_metadata(meta).unwrap();
+        b.set_is_ab_device(is_ab);
+        b.resize_partition("vendor_b", 4096).unwrap();
+        let w = b.export(&mut hasher, &mut out).unwrap();
+        assert_eq!(extents_of(&out[..w], "vendor_b", &mut hasher), [(2048, 8)]);
+    }
+}

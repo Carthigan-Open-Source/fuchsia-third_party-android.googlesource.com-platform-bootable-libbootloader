@@ -21,9 +21,11 @@ use core::cmp::min;
 
 use super::MetadataBuilder;
 use crate::{
+    block_device_partition_name, partition_slot_suffix,
     validation::{DeviceSectorRange, SectorRange},
-    LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LP_PARTITION_ATTR_UPDATED, LP_SECTOR_SIZE,
-    LP_TARGET_TYPE_LINEAR, SECTOR_BYTES,
+    LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
+    LP_PARTITION_ATTR_UPDATED, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR, SECTOR_BYTES,
+    SUPER_PARTITION_NAME,
 };
 
 /// Result of extending a partition's final linear extent in place.
@@ -84,7 +86,8 @@ impl MetadataBuilder {
 
     /// Collects aligned free [`DeviceSectorRange`] gaps across all block devices (bounded by
     /// `[first_logical_sector, bdev.size / SECTOR_BYTES)`), reusing `cached_occupied` for its
-    /// device so no device is scanned twice.
+    /// device so no device is scanned twice. Regions are not yet rounded to whole logical blocks
+    /// so [`Self::prioritize_second_half_of_super`] can split at the midpoint first.
     fn free_regions(
         &self,
         cached_occupied: Option<(u32, &[SectorRange])>,
@@ -126,6 +129,53 @@ impl MetadataBuilder {
         Ok(free)
     }
 
+    /// Returns whether growing `name` should prefer the second half of `super`, mirroring Android
+    /// `liblp`'s `IsABDevice() && ShouldHalveSuper() && GetPartitionSlotSuffix(name) == "_b"`.
+    /// Virtual A/B is detected from `LP_HEADER_FLAG_VIRTUAL_AB_DEVICE`.
+    fn should_prioritize_second_half_of_super(&self, name: &str) -> bool {
+        self.is_ab_device
+            && (self.header_flags & LP_HEADER_FLAG_VIRTUAL_AB_DEVICE) == 0
+            && self.block_devices.first().and_then(|b| block_device_partition_name(b).ok())
+                == Some(SUPER_PARTITION_NAME)
+            && partition_slot_suffix(name) == "_b"
+    }
+
+    /// Mirrors Android `liblp`'s `MetadataBuilder::PrioritizeSecondHalfOfSuper`: moves the free
+    /// regions of `block_devices[0]` above its aligned midpoint (splitting the region that spans
+    /// it) ahead of all other regions.
+    fn prioritize_second_half_of_super(
+        &self,
+        free: Vec<DeviceSectorRange>,
+    ) -> Result<Vec<DeviceSectorRange>, LiblpError> {
+        let Some(super_bdev) = self.block_devices.first() else {
+            return Ok(free);
+        };
+        let first_sector = super_bdev.first_logical_sector;
+        let Some(span) = (super_bdev.size / SECTOR_BYTES).checked_sub(first_sector) else {
+            return Ok(free);
+        };
+        let Ok(midpoint) = align_sector_up(super_bdev, first_sector + span / 2) else {
+            return Ok(free);
+        };
+        let mut first_half = Vec::new();
+        let mut second_half = Vec::new();
+        first_half.try_reserve(free.len()).map_err(|_| LiblpError::OutOfMemory)?;
+        second_half.try_reserve(free.len() + 1).map_err(|_| LiblpError::OutOfMemory)?;
+        for region in free {
+            if region.dev_idx != 0 || region.end <= midpoint {
+                first_half.push(region);
+            } else if region.start < midpoint {
+                first_half.push(DeviceSectorRange { end: midpoint, ..region });
+                second_half.push(DeviceSectorRange { start: midpoint, ..region });
+            } else {
+                second_half.push(region);
+            }
+        }
+        second_half.try_reserve(first_half.len()).map_err(|_| LiblpError::OutOfMemory)?;
+        second_half.extend(first_half);
+        Ok(second_half)
+    }
+
     /// Computes how far the final linear extent of `self.partitions[part_idx]` can grow in place
     /// (up to `sectors_needed`), without modifying `self.partitions`.
     fn plan_tail_extension(
@@ -160,15 +210,20 @@ impl MetadataBuilder {
         Ok(TailExtension { sectors, occupied: Some((tail_dev, occupied)) })
     }
 
-    /// Allocates `sectors_needed` linear sectors from the free regions of all block devices,
-    /// returning the new extents without modifying `self`.
+    /// Allocates `sectors_needed` linear sectors for `self.partitions[part_idx]` from the free
+    /// regions of all block devices, returning the new extents without modifying `self`.
     fn allocate_from_free_regions(
         &self,
+        part_idx: usize,
         mut sectors_needed: u64,
         sectors_per_block: u64,
         cached_occupied: Option<(u32, &[SectorRange])>,
     ) -> Result<Vec<LpMetadataExtent>, LiblpError> {
-        let free = self.free_regions(cached_occupied)?;
+        let mut free = self.free_regions(cached_occupied)?;
+        if self.should_prioritize_second_half_of_super(self.partitions[part_idx].name_str()?) {
+            free = self.prioritize_second_half_of_super(free)?;
+        }
+
         let mut added_extents = Vec::new();
         for region in &free {
             if sectors_needed == 0 {
@@ -212,6 +267,7 @@ impl MetadataBuilder {
         if sectors_needed > 0 {
             let cached_occupied = tail.occupied.as_ref().map(|(dev, occ)| (*dev, occ.as_slice()));
             added_extents = self.allocate_from_free_regions(
+                part_idx,
                 sectors_needed,
                 sectors_per_block,
                 cached_occupied,
