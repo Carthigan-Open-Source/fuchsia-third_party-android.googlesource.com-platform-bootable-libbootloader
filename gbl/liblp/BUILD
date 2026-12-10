@@ -85,6 +85,17 @@ rust_library(
     ],
 )
 
+# Builders for synthetic `super` metadata used by the `liblp` unit tests.
+rust_library(
+    name = "liblp_testutils",
+    testonly = True,
+    srcs = ["test/lib.rs"],
+    deps = [
+        ":liblp",
+        "@zerocopy",
+    ],
+)
+
 rust_test(
     name = "liblp_test",
     size = "small",
@@ -96,6 +107,7 @@ rust_test(
     data = ["@gbl//liblp/testdata"],
     deps = [
         ":liblp",
+        ":liblp_testutils",
         "@avb//:avb_bindgen",
         "@avb//:avb_crypto_ops_for_test",
         "@gbl//libavb:sysdeps",

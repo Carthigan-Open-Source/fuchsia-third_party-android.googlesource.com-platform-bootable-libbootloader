@@ -25,8 +25,10 @@ use zerocopy::{ByteSlice, FromBytes, Immutable, IntoBytes, Ref};
 pub use liblp_bindgen::{
     LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader,
     LpMetadataPartition, LpMetadataPartitionGroup, LpMetadataTableDescriptor,
-    LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE, LP_METADATA_HEADER_MAGIC,
-    LP_PARTITION_RESERVED_BYTES, LP_SECTOR_SIZE,
+    LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE,
+    LP_METADATA_HEADER_MAGIC, LP_METADATA_MAJOR_VERSION, LP_METADATA_MINOR_VERSION_MAX,
+    LP_PARTITION_ATTR_READONLY, LP_PARTITION_ATTR_UPDATED, LP_PARTITION_RESERVED_BYTES,
+    LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR,
 };
 
 /// Default GPT partition name holding logical partition metadata and extents.
@@ -121,6 +123,8 @@ pub enum LiblpError {
     InvalidHeader,
     /// Checksum verification failed
     InvalidChecksum,
+    /// Requested `slot_number` exceeds `geometry.metadata_slot_count`.
+    InvalidSlot,
     /// Metadata tables contain invalid descriptors, references, extents, or flags.
     InvalidTable,
     /// Integer overflow occurred while computing offsets, sector counts, or sizes.
@@ -134,6 +138,7 @@ impl Display for LiblpError {
             Self::InvalidMagic => "Invalid LP metadata magic",
             Self::InvalidHeader => "Invalid LP metadata header",
             Self::InvalidChecksum => "LP metadata checksum mismatch",
+            Self::InvalidSlot => "Invalid LP metadata slot",
             Self::InvalidTable => "Invalid LP metadata table",
             Self::ArithmeticOverflow => "Arithmetic overflow in LP metadata",
         };
@@ -167,20 +172,59 @@ pub fn block_device_partition_name(
     parse_name(block_device.partition_name.as_bytes())
 }
 
-fn get_primary_geometry_offset() -> usize {
+/// Returns the byte offset of the primary `LpMetadataGeometry` block inside `super`.
+pub const fn get_primary_geometry_offset() -> usize {
     LP_PARTITION_RESERVED_BYTES as usize
 }
 
-fn get_backup_geometry_offset() -> usize {
+/// Returns the byte offset of the backup `LpMetadataGeometry` block inside `super`.
+pub const fn get_backup_geometry_offset() -> usize {
     get_primary_geometry_offset() + LP_METADATA_GEOMETRY_SIZE as usize
 }
 
-fn get_primary_metadata_offset() -> usize {
+const fn get_primary_metadata_base_offset() -> usize {
     get_backup_geometry_offset() + LP_METADATA_GEOMETRY_SIZE as usize
 }
 
-fn get_backup_metadata_offset(metadata_max_size: u32, metadata_slot_count: u32) -> usize {
-    get_primary_metadata_offset() + (metadata_max_size * metadata_slot_count) as usize
+fn metadata_slot_offset(metadata_max_size: u32, raw_slot_index: u32) -> Result<usize, LiblpError> {
+    let slot_off = u64::from(metadata_max_size)
+        .checked_mul(u64::from(raw_slot_index))
+        .ok_or(LiblpError::ArithmeticOverflow)?;
+    let total = (get_primary_metadata_base_offset() as u64)
+        .checked_add(slot_off)
+        .ok_or(LiblpError::ArithmeticOverflow)?;
+    usize::try_from(total).map_err(|_| LiblpError::ArithmeticOverflow)
+}
+
+/// Returns the byte offset of primary metadata slot `slot_number` inside `super`.
+///
+/// Returns `LiblpError::InvalidSlot` if `slot_number >= geometry.metadata_slot_count`.
+pub fn get_primary_metadata_offset(
+    geometry: &LpMetadataGeometry,
+    slot_number: u32,
+) -> Result<usize, LiblpError> {
+    if slot_number >= geometry.metadata_slot_count {
+        return Err(LiblpError::InvalidSlot);
+    }
+    metadata_slot_offset(geometry.metadata_max_size, slot_number)
+}
+
+/// Returns the byte offset of backup metadata slot `slot_number` inside `super`.
+///
+/// The backup copies of all `metadata_slot_count` slots follow the primary copies. Returns
+/// `LiblpError::InvalidSlot` if `slot_number >= geometry.metadata_slot_count`.
+pub fn get_backup_metadata_offset(
+    geometry: &LpMetadataGeometry,
+    slot_number: u32,
+) -> Result<usize, LiblpError> {
+    if slot_number >= geometry.metadata_slot_count {
+        return Err(LiblpError::InvalidSlot);
+    }
+    let raw_slot_index = geometry
+        .metadata_slot_count
+        .checked_add(slot_number)
+        .ok_or(LiblpError::ArithmeticOverflow)?;
+    metadata_slot_offset(geometry.metadata_max_size, raw_slot_index)
 }
 
 /// Trait for sha256 hashing in liblp. Users of liblp can choose their
@@ -295,18 +339,18 @@ fn verify_table_checksum<'a>(
     Ok(table_data)
 }
 
-/// Parses the primary or backup metadata from the buffer
-/// Input buffer should contain first N bytes of the super partition,
-/// where N >= reserved bytes + 2 * (geometry size + metadata size)
+/// Parses metadata slot `slot_number` from a buffer starting at byte 0 of `super`.
 ///
-/// The primary metadata slot starts after both geometry copies and the backup copy follows all
-/// primary slots, so the backup is only consulted when the primary copy fails validation.
+/// The primary copy of each slot starts after both geometry copies and the backup copies follow
+/// all primary slots, so the backup is only consulted when the primary copy fails validation.
 pub fn parse_metadata<'a>(
     buffer: &'a [u8],
-    metadata_max_size: u32,
-    metadata_slot_count: u32,
+    geometry: &LpMetadataGeometry,
+    slot_number: u32,
     hasher: &mut impl HashOps,
 ) -> Result<ParseMetadataResult<'a>, LiblpError> {
+    let primary_offset = get_primary_metadata_offset(geometry, slot_number)?;
+    let backup_offset = get_backup_metadata_offset(geometry, slot_number)?;
     let mut try_parse = |offset: usize| {
         let (metadata, _) = Ref::<_, LpMetadataHeader>::from_prefix(
             buffer.get(offset..).ok_or(LiblpError::BufferTooSmall)?,
@@ -316,8 +360,7 @@ pub fn parse_metadata<'a>(
         let table_buffer = verify_table_checksum(buffer, metadata, offset, hasher)?;
         Ok(ParseMetadataResult { metadata, table_buffer })
     };
-    try_parse(get_primary_metadata_offset())
-        .or_else(|_| try_parse(get_backup_metadata_offset(metadata_max_size, metadata_slot_count)))
+    try_parse(primary_offset).or_else(|_| try_parse(backup_offset))
 }
 
 fn parse_table<'a, T>(
@@ -341,9 +384,11 @@ pub const MAX_SUPPORTED_SLOTS: u32 = 3;
 /// These limits can be increased, just uses more memory during parsing.
 pub const MAX_SUPPORTED_METADATA_SIZE: u32 = 128 * 1024; // 128KB
 
-/// Parse the super partition metadata from the buffer
+/// Parses LP metadata slot `slot_number` (falling back from primary to backup) from a buffer
+/// starting at byte 0 of `super`.
 pub fn parse<'a>(
     buffer: &'a [u8],
+    slot_number: u32,
     hasher: &mut impl HashOps,
 ) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
     let geometry = parse_geometry(buffer, hasher)?;
@@ -357,7 +402,7 @@ pub fn parse<'a>(
     }
 
     let ParseMetadataResult { metadata, table_buffer } =
-        parse_metadata(buffer, geometry.metadata_max_size, geometry.metadata_slot_count, hasher)?;
+        parse_metadata(buffer, &geometry, slot_number, hasher)?;
 
     let partitions_desc = &metadata.partitions;
     let partitions: Ref<_, [LpMetadataPartition]> = parse_table(table_buffer, partitions_desc)?;
