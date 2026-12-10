@@ -18,16 +18,11 @@
 
 use crate::{AvbHashOps, TEST_DATA_PATH};
 use liblp::{
-    parse, parse_geometry, LiblpError, LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE,
-    LP_PARTITION_RESERVED_BYTES,
+    block_device_partition_name, group_name, parse, parse_geometry, partition_name, LiblpError,
+    LpMetadataPartition, LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE,
+    LP_PARTITION_RESERVED_BYTES, SUPER_PARTITION_NAME,
 };
-use std::ffi::{CStr, FromBytesUntilNulError};
 use std::fs;
-use zerocopy::transmute_ref;
-
-fn to_cstr(name: &[i8]) -> Result<&CStr, FromBytesUntilNulError> {
-    CStr::from_bytes_until_nul(transmute_ref!(name))
-}
 
 #[test]
 fn buffer_too_small_for_version() {
@@ -41,7 +36,7 @@ fn buffer_too_small_for_version() {
 }
 
 #[test]
-fn parse_super_bin() {
+fn parse_super_bin_and_helpers() {
     let buffer =
         fs::read(format!("{TEST_DATA_PATH}/super.bin")).expect("Failed to read testdata/super.bin");
     let mut hasher = AvbHashOps::default();
@@ -50,8 +45,42 @@ fn parse_super_bin() {
     let magic = metadata.geometry.magic;
     assert_eq!(magic, LP_METADATA_GEOMETRY_MAGIC, "geometry magic must match");
     assert!(!metadata.partitions.is_empty(), "super.bin should contain partitions");
-    let partition_name = to_cstr(&metadata.partitions[0].name).unwrap().to_str().unwrap();
-    assert_eq!(partition_name, "system_a");
+    assert!(!metadata.block_devices.is_empty(), "super.bin should contain super block device");
+
+    let super_bdev = metadata.super_block_device().unwrap();
+    assert_eq!(
+        block_device_partition_name(super_bdev).unwrap(),
+        SUPER_PARTITION_NAME,
+        "first block device must be super"
+    );
+
+    let sys_a = metadata.find_partition("system_a").expect("system_a must exist");
+    assert_eq!(partition_name(sys_a).unwrap(), "system_a", "partition name helper mismatch");
+    let sys_a_size = metadata.partition_size(sys_a).unwrap();
+    assert!(sys_a_size > 0, "system_a in super.bin should have non-zero size");
+    let grp = metadata.partition_group(sys_a).unwrap();
+    assert!(!group_name(grp).unwrap().is_empty(), "group name must be non-empty");
+}
+
+#[test]
+fn lookup_helpers_reject_out_of_range_references() {
+    let buffer =
+        fs::read(format!("{TEST_DATA_PATH}/super.bin")).expect("Failed to read testdata/super.bin");
+    let mut hasher = AvbHashOps::default();
+    let metadata = parse(&buffer, &mut hasher).expect("super.bin should parse");
+    assert_eq!(metadata.find_partition("no_such_partition"), None);
+
+    // Entries pointing past the extent or group tables must not index out of bounds.
+    let sys_a = metadata.find_partition("system_a").expect("system_a must exist");
+    let bogus = LpMetadataPartition {
+        first_extent_index: u32::MAX,
+        num_extents: 1,
+        group_index: u32::MAX,
+        ..*sys_a
+    };
+    assert_eq!(metadata.partition_extents(&bogus), Err(LiblpError::InvalidTable));
+    assert_eq!(metadata.partition_size(&bogus), Err(LiblpError::InvalidTable));
+    assert_eq!(metadata.partition_group(&bogus), Err(LiblpError::InvalidTable));
 }
 
 #[test]
@@ -73,6 +102,5 @@ fn parse_uses_primary_metadata_when_backup_is_corrupt() {
 
     let metadata = parse(&buffer, &mut hasher)
         .expect("primary metadata must be used when the backup copy is corrupt");
-    let partition_name = to_cstr(&metadata.partitions[0].name).unwrap().to_str().unwrap();
-    assert_eq!(partition_name, "system_a");
+    assert_eq!(partition_name(&metadata.partitions[0]).unwrap(), "system_a");
 }
