@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-//! Tests for `MetadataBuilder` construction and round trips.
+//! Tests for `MetadataBuilder` construction, round trips, and partition add/remove.
 
 use crate::AvbHashOps;
 use liblp::{
@@ -209,4 +209,100 @@ fn export_rejects_output_smaller_than_metadata_max_size() {
         builder.export(&mut AvbHashOps::default(), &mut out),
         Err(LiblpError::BufferTooSmall)
     );
+}
+
+#[test]
+fn builder_add_and_remove_partition() {
+    let mut hasher = AvbHashOps::default();
+    let geom = build_geometry(&mut hasher, 8192, 2, 4096);
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector: 256,
+        alignment: 4096,
+        alignment_offset: 0,
+        size: 1024 * 1024,
+        partition_name: fixed_name(SUPER_PARTITION_NAME),
+        flags: 0,
+    }];
+    let groups = [LpMetadataPartitionGroup {
+        name: fixed_name(liblp::DEFAULT_GROUP_NAME),
+        flags: 0,
+        maximum_size: 0,
+    }];
+    let raw = serialize_slot(&mut hasher, 0, &[], &[], &groups, &bdevs);
+    let meta = parse_metadata(&geom, &raw, &mut hasher).unwrap();
+    let mut builder = MetadataBuilder::from_metadata(&meta).unwrap();
+
+    // Reject invalid LP names (empty, interior NUL, >36 bytes).
+    assert_eq!(builder.add_partition(""), Err(LiblpError::InvalidName));
+    assert_eq!(builder.add_partition("bad\0name"), Err(LiblpError::InvalidName));
+    assert_eq!(builder.add_partition(&"a".repeat(37)), Err(LiblpError::InvalidName));
+
+    // Add then grow, and reject a duplicate.
+    builder.add_partition("custom_a").unwrap();
+    builder.resize_partition("custom_a", 8192).unwrap();
+    assert_eq!(builder.add_partition("custom_a"), Err(LiblpError::AlreadyExists));
+
+    // A new partition starts empty, and a failed grow leaves it empty.
+    builder.add_partition("too_big").unwrap();
+    assert_eq!(
+        builder.resize_partition("too_big", 64 * 1024 * 1024),
+        Err(LiblpError::InsufficientSpace)
+    );
+    let mut out = vec![0u8; 8192];
+    let len = builder.export(&mut hasher, &mut out).unwrap();
+    let reparsed = parse_metadata(&geom, &out[..len], &mut hasher).unwrap();
+    let p = reparsed.find_partition("custom_a").unwrap();
+    assert_eq!(reparsed.partition_size(p).unwrap(), 8192);
+    assert_eq!(reparsed.partition_size(reparsed.find_partition("too_big").unwrap()).unwrap(), 0);
+    assert!(builder.remove_partition("too_big"));
+
+    // Remove existing returns true; removing missing returns false.
+    assert!(builder.remove_partition("custom_a"));
+    assert!(!builder.remove_partition("nonexistent"));
+    let len2 = builder.export(&mut hasher, &mut out).unwrap();
+    let reparsed2 = parse_metadata(&geom, &out[..len2], &mut hasher).unwrap();
+    assert!(reparsed2.find_partition("custom_a").is_none());
+
+    // Missing default group returns InvalidTable (not NotFound).
+    let no_default_groups =
+        [LpMetadataPartitionGroup { name: fixed_name("other"), flags: 0, maximum_size: 0 }];
+    let raw_no_def = serialize_slot(&mut hasher, 0, &[], &[], &no_default_groups, &bdevs);
+    let meta_no_def = parse_metadata(&geom, &raw_no_def, &mut hasher).unwrap();
+    let mut builder_no_def = MetadataBuilder::from_metadata(&meta_no_def).unwrap();
+    assert_eq!(builder_no_def.add_partition("p"), Err(LiblpError::InvalidTable));
+}
+
+#[test]
+fn export_rejects_metadata_larger_than_metadata_max_size() {
+    let mut hasher = AvbHashOps::default();
+    let geom = build_geometry(&mut hasher, 4096, 1, 4096);
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector: 256,
+        alignment: 4096,
+        alignment_offset: 0,
+        size: 1024 * 1024,
+        partition_name: fixed_name(SUPER_PARTITION_NAME),
+        flags: 0,
+    }];
+    let groups = [LpMetadataPartitionGroup {
+        name: fixed_name(liblp::DEFAULT_GROUP_NAME),
+        flags: 0,
+        maximum_size: 0,
+    }];
+    let raw = serialize_slot(&mut hasher, 0, &[], &[], &groups, &bdevs);
+    let meta = parse_metadata(&geom, &raw, &mut hasher).unwrap();
+    let mut builder = MetadataBuilder::from_metadata(&meta).unwrap();
+
+    // Add partitions until the header and tables no longer fit in a 4 KiB slot.
+    let mut out = vec![0u8; 4096];
+    let mut exported = 0;
+    let err = loop {
+        builder.add_partition(&format!("p{exported}")).unwrap();
+        match builder.export(&mut hasher, &mut out) {
+            Ok(_) => exported += 1,
+            Err(e) => break e,
+        }
+    };
+    assert!(exported > 0);
+    assert_eq!(err, LiblpError::InsufficientSpace);
 }

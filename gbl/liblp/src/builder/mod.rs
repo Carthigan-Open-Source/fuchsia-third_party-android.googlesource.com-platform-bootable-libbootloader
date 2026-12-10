@@ -21,7 +21,7 @@ use core::ffi::c_char;
 use zerocopy::{ByteSlice, IntoBytes};
 
 use crate::{
-    block_device_partition_name, group_name, parse_name,
+    block_device_partition_name, group_name, is_valid_partition_name, parse_name,
     parser::LpMetadata,
     partition_name,
     serializer::serialize_builder,
@@ -30,7 +30,8 @@ use crate::{
         validate_no_slot_suffixed_block_devices, validate_unique_names,
     },
     HashOps, LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry,
-    LpMetadataPartitionGroup, LP_MAX_NAME_LEN, LP_TARGET_TYPE_LINEAR, SECTOR_BYTES,
+    LpMetadataPartitionGroup, DEFAULT_GROUP_NAME, LP_MAX_NAME_LEN, LP_TARGET_TYPE_LINEAR,
+    SECTOR_BYTES,
 };
 
 mod resize;
@@ -211,6 +212,42 @@ impl MetadataBuilder {
             }
         }
         Ok(total)
+    }
+
+    /// Creates a new empty logical partition in the [`DEFAULT_GROUP_NAME`] group, mirroring
+    /// Android `MetadataBuilder::AddPartition`.
+    pub fn add_partition(&mut self, name: &str) -> Result<(), LiblpError> {
+        if !is_valid_partition_name(name) {
+            return Err(LiblpError::InvalidName);
+        }
+        if self.find_partition_index(name).is_some() {
+            return Err(LiblpError::AlreadyExists);
+        }
+        let default_group_idx = self
+            .groups
+            .iter()
+            .position(|g| group_name(g).ok() == Some(DEFAULT_GROUP_NAME))
+            .ok_or(LiblpError::InvalidTable)?;
+
+        let mut name_buf = [0 as c_char; LP_MAX_NAME_LEN];
+        name_buf.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        self.partitions.try_reserve(1).map_err(|_| LiblpError::OutOfMemory)?;
+        self.partitions.push(PartitionEntry {
+            name: name_buf,
+            attributes: 0,
+            group_index: u32::try_from(default_group_idx).map_err(|_| LiblpError::InvalidTable)?,
+            extents: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Removes `name` and all of its extents; returns `true` if a partition was removed.
+    pub fn remove_partition(&mut self, name: &str) -> bool {
+        if let Some(idx) = self.find_partition_index(name) {
+            self.partitions.remove(idx);
+            return true;
+        }
+        false
     }
 
     /// Serializes this builder into a v10.2 LP metadata slot inside `out_slot`.

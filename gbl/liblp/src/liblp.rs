@@ -47,6 +47,9 @@ pub use parser::{
 /// Default GPT partition name holding logical partition metadata and extents.
 pub const SUPER_PARTITION_NAME: &str = "super";
 
+/// Default partition group name used when creating ungrouped logical partitions.
+pub const DEFAULT_GROUP_NAME: &str = "default";
+
 /// Maximum length in bytes of a NUL-padded LP metadata partition/group/block-device name.
 pub const LP_MAX_NAME_LEN: usize = 36;
 
@@ -85,6 +88,10 @@ pub enum LiblpError {
     InvalidTable,
     /// Target logical partition does not exist in metadata.
     NotFound,
+    /// Target logical partition already exists in metadata.
+    AlreadyExists,
+    /// A caller-supplied partition name is empty, too long, or contains a NUL byte.
+    InvalidName,
     /// A partition group's `maximum_size`, the free space on the block devices, or
     /// `metadata_max_size` would be exceeded.
     InsufficientSpace,
@@ -105,12 +112,20 @@ impl Display for LiblpError {
             Self::InvalidSlot => "Invalid LP metadata slot",
             Self::InvalidTable => "Invalid LP metadata table",
             Self::NotFound => "Logical partition not found",
+            Self::AlreadyExists => "Partition already exists",
+            Self::InvalidName => "Invalid LP partition name",
             Self::InsufficientSpace => "Insufficient space in LP metadata or partition group",
             Self::OutOfMemory => "Out of memory",
             Self::ArithmeticOverflow => "Arithmetic overflow in LP metadata",
         };
         f.write_str(msg)
     }
+}
+
+/// Returns `true` when `name` fits in a NUL-padded LP metadata name field: non-empty, at most
+/// [`LP_MAX_NAME_LEN`] bytes, and free of interior NUL bytes.
+pub fn is_valid_partition_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= LP_MAX_NAME_LEN && !name.as_bytes().contains(&0)
 }
 
 /// Mirrors Android `liblp`'s `GetPartitionSlotSuffix`: returns `"_a"` or `"_b"` if `name` is
