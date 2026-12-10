@@ -54,14 +54,13 @@ pub fn get_total_metadata_size(metadata_max_size: u32, max_slots: u32) -> Result
     u64::from(LP_PARTITION_RESERVED_BYTES).checked_add(doubled).ok_or(LiblpError::InvalidHeader)
 }
 
-/// Represents the parsed metadata of a super partition.
-/// Stored as references into the original buffer.
+/// Represents the parsed metadata of a `super` partition metadata slot.
 #[derive(PartialEq, Debug)]
 pub struct LpMetadata<B: ByteSlice> {
-    /// Geometry of super metadata
-    pub geometry: Ref<B, LpMetadataGeometry>,
-    /// Most important metadata structure, including partition
-    pub metadata: Ref<B, LpMetadataHeader>,
+    /// Validated geometry structure of the `super` partition.
+    pub geometry: LpMetadataGeometry,
+    /// Validated v10.2 metadata header.
+    pub metadata: LpMetadataHeader,
     /// List of logical partitions in this super partition
     pub partitions: Ref<B, [LpMetadataPartition]>,
     /// List of all extents for all logical partitions. LpMetadataPartition
@@ -189,6 +188,11 @@ pub const fn get_backup_geometry_offset() -> usize {
     get_primary_geometry_offset() + LP_METADATA_GEOMETRY_SIZE as usize
 }
 
+/// Returns the combined byte length of the primary and backup geometry blocks (`8192`).
+pub const fn get_geometry_region_size() -> usize {
+    (LP_METADATA_GEOMETRY_SIZE as usize) * 2
+}
+
 const fn get_primary_metadata_base_offset() -> usize {
     get_backup_geometry_offset() + LP_METADATA_GEOMETRY_SIZE as usize
 }
@@ -312,37 +316,48 @@ pub fn verify_metadata<T: ByteSlice>(
     Ok(())
 }
 
-/// Parses the primary or backup geometry from the buffer
-/// Input buffer should contain first N bytes of the super partition,
-/// where N >= reserved bytes + 2 * geometry size
+/// Parses and validates primary or backup geometry from an 8 KiB geometry pair buffer read from
+/// `super` at [`get_primary_geometry_offset`].
+pub fn parse_geometry_pair(
+    geometry_pair: &[u8],
+    hasher: &mut impl HashOps,
+) -> Result<LpMetadataGeometry, LiblpError> {
+    let backup_rel = LP_METADATA_GEOMETRY_SIZE as usize;
+    if geometry_pair.len() < get_geometry_region_size() {
+        return Err(LiblpError::BufferTooSmall);
+    }
+    let geometry = parse_geometry_block(geometry_pair, hasher)
+        .or_else(|_| parse_geometry_block(&geometry_pair[backup_rel..], hasher))?;
+    Ok(Ref::read(&geometry))
+}
+
+/// Parses the primary or backup geometry from a buffer starting at byte 0 of `super`.
 pub fn parse_geometry<'a>(
     buffer: &'a [u8],
     hasher: &mut impl HashOps,
 ) -> Result<Ref<&'a [u8], LpMetadataGeometry>, LiblpError> {
-    let geometry_offset = get_primary_geometry_offset();
-    let (geometry, _) = Ref::<_, LpMetadataGeometry>::from_prefix(
-        buffer.get(geometry_offset..).ok_or(LiblpError::BufferTooSmall)?,
-    )
-    .map_err(|_| LiblpError::BufferTooSmall)?;
-
-    if verify_geometry(geometry, hasher).is_ok() {
-        return Ok(geometry);
-    }
-    let (backup_geometry, _) = Ref::<_, LpMetadataGeometry>::from_prefix(
-        buffer.get(get_backup_geometry_offset()..).ok_or(LiblpError::BufferTooSmall)?,
-    )
-    .map_err(|_| LiblpError::BufferTooSmall)?;
-    verify_geometry(backup_geometry, hasher)?;
-    Ok(backup_geometry)
+    let primary = buffer.get(get_primary_geometry_offset()..).ok_or(LiblpError::BufferTooSmall)?;
+    parse_geometry_block(primary, hasher).or_else(|_| {
+        let backup =
+            buffer.get(get_backup_geometry_offset()..).ok_or(LiblpError::BufferTooSmall)?;
+        parse_geometry_block(backup, hasher)
+    })
 }
 
-/// Result of parsing metadata, including the metadata structure
-/// and the raw table buffer for further parsing
-pub struct ParseMetadataResult<'a> {
-    /// The metadata header structure, referencing into the original buffer
-    pub metadata: Ref<&'a [u8], LpMetadataHeader>,
-    /// Raw table buffer, which contains partition/extents/groups tables
-    pub table_buffer: &'a [u8],
+/// Parses and verifies a single geometry block at the start of `buffer`.
+fn parse_geometry_block<'a>(
+    buffer: &'a [u8],
+    hasher: &mut impl HashOps,
+) -> Result<Ref<&'a [u8], LpMetadataGeometry>, LiblpError> {
+    let (geometry, _) = Ref::<_, LpMetadataGeometry>::from_prefix(buffer)
+        .map_err(|_| LiblpError::BufferTooSmall)?;
+    verify_geometry(geometry, hasher)?;
+    Ok(geometry)
+}
+
+struct ParseMetadataResult<'a> {
+    metadata: LpMetadataHeader,
+    table_buffer: &'a [u8],
 }
 
 fn parse_header<'a>(
@@ -366,26 +381,7 @@ fn parse_header<'a>(
     if digest != header.tables_checksum {
         return Err(LiblpError::InvalidChecksum);
     }
-    Ok(ParseMetadataResult { metadata: header, table_buffer })
-}
-
-/// Parses metadata slot `slot_number` from a buffer starting at byte 0 of `super`.
-///
-/// The primary copy of each slot starts after both geometry copies and the backup copies follow
-/// all primary slots, so the backup is only consulted when the primary copy fails validation.
-pub fn parse_metadata<'a>(
-    buffer: &'a [u8],
-    geometry: &LpMetadataGeometry,
-    slot_number: u32,
-    hasher: &mut impl HashOps,
-) -> Result<ParseMetadataResult<'a>, LiblpError> {
-    let primary_offset = get_primary_metadata_offset(geometry, slot_number)?;
-    let backup_offset = get_backup_metadata_offset(geometry, slot_number)?;
-    let try_at = |offset: usize, h: &mut _| -> Result<ParseMetadataResult<'a>, LiblpError> {
-        let slice = buffer.get(offset..).ok_or(LiblpError::BufferTooSmall)?;
-        parse_header(slice, geometry.metadata_max_size, h)
-    };
-    try_at(primary_offset, hasher).or_else(|_| try_at(backup_offset, hasher))
+    Ok(ParseMetadataResult { metadata: Ref::read(&header), table_buffer })
 }
 
 fn parse_table<T>(
@@ -419,7 +415,7 @@ where
 /// Like Android `liblp`'s `reader.cpp`, this does not check names, `LINEAR` extent sector bounds,
 /// `ZERO` extent target data, or extent target types.
 fn build_and_validate_metadata<'a>(
-    geometry: Ref<&'a [u8], LpMetadataGeometry>,
+    geometry: LpMetadataGeometry,
     raw: ParseMetadataResult<'a>,
 ) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
     let header = raw.metadata;
@@ -468,6 +464,26 @@ fn build_and_validate_metadata<'a>(
     Ok(LpMetadata { geometry, metadata: header, partitions, extents, groups, block_devices })
 }
 
+/// Parses and validates a single LP metadata slot buffer against a previously parsed `geometry`.
+pub fn parse_metadata<'a>(
+    geometry: &LpMetadataGeometry,
+    slot_buffer: &'a [u8],
+    hasher: &mut impl HashOps,
+) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
+    validate_geometry_limits(geometry)?;
+    parse_metadata_slot(geometry, slot_buffer, hasher)
+}
+
+/// [`parse_metadata`] for a `geometry` whose limits have already been validated.
+fn parse_metadata_slot<'a>(
+    geometry: &LpMetadataGeometry,
+    slot_buffer: &'a [u8],
+    hasher: &mut impl HashOps,
+) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
+    let raw = parse_header(slot_buffer, geometry.metadata_max_size, hasher)?;
+    build_and_validate_metadata(*geometry, raw)
+}
+
 /// Parses LP metadata slot `slot_number` (falling back from primary to backup) from a buffer
 /// starting at byte 0 of `super`.
 pub fn parse<'a>(
@@ -475,7 +491,15 @@ pub fn parse<'a>(
     slot_number: u32,
     hasher: &mut impl HashOps,
 ) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
-    let geometry = parse_geometry(buffer, hasher)?;
-    let raw = parse_metadata(buffer, &geometry, slot_number, hasher)?;
-    build_and_validate_metadata(geometry, raw)
+    let geometry_ref = parse_geometry(buffer, hasher)?;
+    let geometry = Ref::read(&geometry_ref);
+    let primary_offset = get_primary_metadata_offset(&geometry, slot_number)?;
+    if let Some(primary_slice) = buffer.get(primary_offset..) {
+        if let Ok(meta) = parse_metadata_slot(&geometry, primary_slice, hasher) {
+            return Ok(meta);
+        }
+    }
+    let backup_offset = get_backup_metadata_offset(&geometry, slot_number)?;
+    let backup_slice = buffer.get(backup_offset..).ok_or(LiblpError::BufferTooSmall)?;
+    parse_metadata_slot(&geometry, backup_slice, hasher)
 }

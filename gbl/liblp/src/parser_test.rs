@@ -19,8 +19,9 @@
 use crate::{AvbHashOps, TEST_DATA_PATH};
 use core::mem::size_of;
 use liblp::{
-    block_device_partition_name, get_backup_metadata_offset, get_primary_geometry_offset,
-    get_primary_metadata_offset, group_name, parse, parse_geometry, partition_name, LiblpError,
+    block_device_partition_name, get_backup_geometry_offset, get_backup_metadata_offset,
+    get_geometry_region_size, get_primary_geometry_offset, get_primary_metadata_offset, group_name,
+    parse, parse_geometry, parse_geometry_pair, parse_metadata, partition_name, LiblpError,
     LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader,
     LpMetadataPartition, LpMetadataPartitionGroup, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
     LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_MINOR_VERSION_MAX, LP_PARTITION_ATTR_DYNDATA,
@@ -522,5 +523,104 @@ fn parse_falls_back_to_backup_geometry_with_invalid_limits() {
     assert_eq!(
         recovered.partition_size(recovered.find_partition("system_a").unwrap()).unwrap(),
         32768
+    );
+}
+
+#[test]
+fn primary_corrupt_falls_back_to_backup_geometry_and_metadata() {
+    let mut buffer =
+        fs::read(format!("{TEST_DATA_PATH}/super.bin")).expect("Failed to read testdata/super.bin");
+    let mut hasher = AvbHashOps::default();
+    let orig = parse(&buffer, 0, &mut hasher).unwrap();
+    let orig_geom = orig.geometry;
+    let orig_max_sz = orig_geom.metadata_max_size;
+    let orig_sys_a_sz = orig.partition_size(orig.find_partition("system_a").unwrap()).unwrap();
+
+    // Corrupt primary geometry and primary slot 0 metadata header.
+    let p_geom = get_primary_geometry_offset();
+    buffer[p_geom] ^= 0xff;
+    let p_slot0 = get_primary_metadata_offset(&orig_geom, 0).unwrap();
+    buffer[p_slot0] ^= 0xff;
+
+    let geom_pair = &buffer[p_geom..p_geom + get_geometry_region_size()];
+    let parsed_geom =
+        parse_geometry_pair(geom_pair, &mut hasher).expect("backup geometry must parse");
+    let max_sz = parsed_geom.metadata_max_size;
+    assert_eq!(max_sz, orig_max_sz, "backup geometry max_size mismatch");
+
+    let recovered = parse(&buffer, 0, &mut hasher).expect("backup slot 0 must parse");
+    let rec_sz = recovered.partition_size(recovered.find_partition("system_a").unwrap()).unwrap();
+    assert_eq!(rec_sz, orig_sys_a_sz, "recovered system_a size must match original");
+
+    // The bounded entry points only need the geometry pair plus one slot's worth of bytes.
+    let b_slot0 = get_backup_metadata_offset(&parsed_geom, 0).unwrap();
+    let slot = &buffer[b_slot0..b_slot0 + max_sz as usize];
+    let bounded = parse_metadata(&parsed_geom, slot, &mut hasher)
+        .expect("backup slot 0 must parse from a single-slot buffer");
+    assert_eq!(
+        bounded.partition_size(bounded.find_partition("system_a").unwrap()).unwrap(),
+        orig_sys_a_sz
+    );
+    assert_eq!(
+        parse_metadata(&parsed_geom, &buffer[p_slot0..p_slot0 + max_sz as usize], &mut hasher)
+            .err(),
+        Some(LiblpError::InvalidMagic),
+        "the corrupted primary slot must not parse on its own"
+    );
+    assert_eq!(
+        parse_geometry_pair(&geom_pair[..get_geometry_region_size() - 1], &mut hasher),
+        Err(LiblpError::BufferTooSmall)
+    );
+    buffer[get_backup_geometry_offset()] ^= 0xff;
+    assert!(
+        parse_geometry_pair(&buffer[p_geom..p_geom + get_geometry_region_size()], &mut hasher)
+            .is_err(),
+        "both geometry copies corrupt must fail"
+    );
+}
+
+#[test]
+fn parse_metadata_accepts_exact_v10_2_slice() {
+    let mut hasher = AvbHashOps::default();
+    let geom = build_geometry(&mut hasher, 4096, 1, 4096);
+    let first_logical_sector = 128u64;
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector,
+        alignment: 4096,
+        alignment_offset: 0,
+        size: 4 * 1024 * 1024,
+        partition_name: fixed_name("super"),
+        flags: 0,
+    }];
+    let groups =
+        [LpMetadataPartitionGroup { name: fixed_name("default"), flags: 0, maximum_size: 0 }];
+    let parts = [LpMetadataPartition {
+        name: fixed_name("vendor_a"),
+        attributes: LP_PARTITION_ATTR_READONLY,
+        first_extent_index: 0,
+        num_extents: 1,
+        group_index: 0,
+    }];
+    let exts = [LpMetadataExtent {
+        num_sectors: 8,
+        target_type: LP_TARGET_TYPE_LINEAR,
+        target_data: first_logical_sector,
+        target_source: 0,
+    }];
+
+    let raw = serialize_slot(&mut hasher, 0, &parts, &exts, &groups, &bdevs);
+    let m = parse_metadata(&geom, &raw, &mut hasher).expect("v10.2 metadata slot must parse");
+    let hdr_sz = m.metadata.header_size;
+    assert_eq!(hdr_sz, size_of::<LpMetadataHeader>() as u32, "v10.2 header_size is 256");
+    assert_eq!(m.partition_size(m.find_partition("vendor_a").unwrap()).unwrap(), 4096);
+
+    // A slot truncated inside its tables or header must not parse.
+    assert_eq!(
+        parse_metadata(&geom, &raw[..raw.len() - 1], &mut hasher),
+        Err(LiblpError::BufferTooSmall)
+    );
+    assert_eq!(
+        parse_metadata(&geom, &raw[..size_of::<LpMetadataHeader>() - 1], &mut hasher),
+        Err(LiblpError::BufferTooSmall)
     );
 }
