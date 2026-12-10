@@ -96,6 +96,7 @@ impl<B: ByteSlice> LpMetadata<B> {
 /// at parse time.
 fn validate_geometry_limits(geometry: &LpMetadataGeometry) -> Result<(), LiblpError> {
     if geometry.metadata_slot_count == 0
+        || (geometry.metadata_max_size as usize) < size_of::<LpMetadataHeader>()
         || !geometry.metadata_max_size.is_multiple_of(LP_SECTOR_SIZE)
     {
         return Err(LiblpError::InvalidHeader);
@@ -206,7 +207,7 @@ fn parse_header<'a>(
     let tables_size = usize::try_from(header.tables_size).map_err(|_| LiblpError::InvalidHeader)?;
     let max_size = usize::try_from(metadata_max_size).map_err(|_| LiblpError::InvalidHeader)?;
     let total_size = header_size.checked_add(tables_size).ok_or(LiblpError::InvalidHeader)?;
-    if tables_size > max_size {
+    if total_size > max_size {
         return Err(LiblpError::InvalidHeader);
     }
     let table_buffer =
@@ -327,13 +328,17 @@ pub fn parse<'a>(
 ) -> Result<LpMetadata<&'a [u8]>, LiblpError> {
     let geometry_ref = parse_geometry(buffer, hasher)?;
     let geometry = Ref::read(&geometry_ref);
+    let max_size =
+        usize::try_from(geometry.metadata_max_size).map_err(|_| LiblpError::InvalidHeader)?;
     let primary_offset = get_primary_metadata_offset(&geometry, slot_number)?;
-    if let Some(primary_slice) = buffer.get(primary_offset..) {
+    if let Some(tail) = buffer.get(primary_offset..) {
+        let primary_slice = &tail[..core::cmp::min(tail.len(), max_size)];
         if let Ok(meta) = parse_metadata_slot(&geometry, primary_slice, hasher) {
             return Ok(meta);
         }
     }
     let backup_offset = get_backup_metadata_offset(&geometry, slot_number)?;
-    let backup_slice = buffer.get(backup_offset..).ok_or(LiblpError::BufferTooSmall)?;
+    let tail = buffer.get(backup_offset..).ok_or(LiblpError::BufferTooSmall)?;
+    let backup_slice = &tail[..core::cmp::min(tail.len(), max_size)];
     parse_metadata_slot(&geometry, backup_slice, hasher)
 }

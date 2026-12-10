@@ -624,3 +624,68 @@ fn parse_metadata_accepts_exact_v10_2_slice() {
         Err(LiblpError::BufferTooSmall)
     );
 }
+
+#[test]
+fn parser_enforces_metadata_max_size_bounds() {
+    let mut hasher = AvbHashOps::default();
+    // metadata_max_size < size_of::<LpMetadataHeader>() (256) must be rejected.
+    let tiny_geom = build_geometry(&mut hasher, 0, 2, 4096);
+    let raw_buf = [0u8; 512];
+    assert_eq!(parse_metadata(&tiny_geom, &raw_buf, &mut hasher), Err(LiblpError::InvalidHeader));
+
+    // header_size + tables_size > metadata_max_size must be rejected even when
+    // tables_size <= metadata_max_size.
+    let geom = build_geometry(&mut hasher, 512, 2, 4096);
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector: 2048,
+        alignment: 4096,
+        alignment_offset: 0,
+        size: 16 * 1024 * 1024,
+        partition_name: fixed_name(SUPER_PARTITION_NAME),
+        flags: 0,
+    }];
+    let groups =
+        [LpMetadataPartitionGroup { name: fixed_name("default"), flags: 0, maximum_size: 0 }];
+    // 5 partitions * 52B + 1 group * 48B + 1 bdev * 64B = 372B tables_size;
+    // 256B header + 372B tables = 628B > 512B metadata_max_size.
+    let parts = [
+        LpMetadataPartition {
+            name: fixed_name("p0"),
+            attributes: 0,
+            first_extent_index: 0,
+            num_extents: 0,
+            group_index: 0,
+        },
+        LpMetadataPartition {
+            name: fixed_name("p1"),
+            attributes: 0,
+            first_extent_index: 0,
+            num_extents: 0,
+            group_index: 0,
+        },
+        LpMetadataPartition {
+            name: fixed_name("p2"),
+            attributes: 0,
+            first_extent_index: 0,
+            num_extents: 0,
+            group_index: 0,
+        },
+        LpMetadataPartition {
+            name: fixed_name("p3"),
+            attributes: 0,
+            first_extent_index: 0,
+            num_extents: 0,
+            group_index: 0,
+        },
+        LpMetadataPartition {
+            name: fixed_name("p4"),
+            attributes: 0,
+            first_extent_index: 0,
+            num_extents: 0,
+            group_index: 0,
+        },
+    ];
+    let raw = serialize_slot(&mut hasher, 0, &parts, &[], &groups, &bdevs);
+    assert!(raw.len() > 512 && raw.len() - size_of::<LpMetadataHeader>() <= 512);
+    assert_eq!(parse_metadata(&geom, &raw, &mut hasher), Err(LiblpError::InvalidHeader));
+}
