@@ -29,7 +29,7 @@ mod validation;
 use core::fmt::{Display, Formatter};
 use zerocopy::IntoBytes;
 
-pub use builder::MetadataBuilder;
+pub use builder::{BlockDeviceInfo, MetadataBuilder};
 pub use liblp_bindgen::{
     LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader,
     LpMetadataPartition, LpMetadataPartitionGroup, LpMetadataTableDescriptor,

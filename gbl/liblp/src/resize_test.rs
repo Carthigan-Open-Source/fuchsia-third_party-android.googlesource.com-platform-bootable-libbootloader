@@ -18,10 +18,10 @@
 
 use crate::{resize_partition, AvbHashOps};
 use liblp::{
-    parse_metadata, LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LpMetadataPartition,
-    LpMetadataPartitionGroup, MetadataBuilder, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
-    LP_PARTITION_ATTR_READONLY, LP_PARTITION_ATTR_UPDATED, LP_TARGET_TYPE_LINEAR,
-    LP_TARGET_TYPE_ZERO, SUPER_PARTITION_NAME,
+    parse_metadata, BlockDeviceInfo, LiblpError, LpMetadataBlockDevice, LpMetadataExtent,
+    LpMetadataPartition, LpMetadataPartitionGroup, MetadataBuilder,
+    LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, LP_PARTITION_ATTR_READONLY, LP_PARTITION_ATTR_UPDATED,
+    LP_TARGET_TYPE_LINEAR, LP_TARGET_TYPE_ZERO, SUPER_PARTITION_NAME,
 };
 use liblp_testutils::{build_geometry, fixed_name, serialize_slot};
 
@@ -557,4 +557,82 @@ fn extend_final_extent_clamps_to_occupied_and_rounds_to_block() {
     let resized = parse_metadata(&geom, &out[..w], &mut hasher).unwrap();
     let sys = resized.find_partition("system_a").unwrap();
     assert_eq!(resized.partition_size(sys).unwrap(), 8192);
+}
+
+#[test]
+fn update_block_device_info_refreshes_alignment_used_by_resize() {
+    let mut hasher = AvbHashOps::default();
+    let geom = build_geometry(&mut hasher, 8192, 2, 4096);
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector: 2048,
+        alignment: 1024 * 1024,
+        alignment_offset: 0,
+        size: 64 * 1024 * 1024,
+        partition_name: fixed_name(SUPER_PARTITION_NAME),
+        flags: 0,
+    }];
+    let groups =
+        [LpMetadataPartitionGroup { name: fixed_name("default"), flags: 0, maximum_size: 0 }];
+    let part = |name: &str, num_extents: u32| LpMetadataPartition {
+        name: fixed_name(name),
+        attributes: LP_PARTITION_ATTR_READONLY,
+        first_extent_index: 0,
+        num_extents,
+        group_index: 0,
+    };
+    let parts = [part("system_a", 1), part("vendor_a", 0)];
+    let exts = [LpMetadataExtent {
+        num_sectors: 8,
+        target_type: LP_TARGET_TYPE_LINEAR,
+        target_data: 2048,
+        target_source: 0,
+    }];
+    let mut out = vec![0u8; 8192];
+    let extents_of = |out: &[u8], name: &str, hasher: &mut AvbHashOps| {
+        let m = parse_metadata(&geom, out, hasher).unwrap();
+        let p = m.find_partition(name).unwrap();
+        m.partition_extents(p)
+            .unwrap()
+            .iter()
+            .map(|e| (e.target_data, e.num_sectors))
+            .collect::<Vec<_>>()
+    };
+    let raw = serialize_slot(&mut hasher, 0, &parts, &exts, &groups, &bdevs);
+    let m = parse_metadata(&geom, &raw, &mut hasher).unwrap();
+
+    // `UpdateBlockDeviceInfo`: a size mismatch, an incompatible logical block size, or a missing
+    // block device leaves the block devices untouched, so resize keeps the stored 1 MiB alignment.
+    let info = BlockDeviceInfo {
+        size: 64 * 1024 * 1024,
+        alignment: 4096,
+        alignment_offset: 0,
+        logical_block_size: 4096,
+    };
+    let mut b = MetadataBuilder::from_metadata(&m).unwrap();
+    assert!(!b.update_block_device_info(0, &BlockDeviceInfo { size: 1, ..info }));
+    assert!(!b.update_block_device_info(0, &BlockDeviceInfo { logical_block_size: 3072, ..info }));
+    assert!(!b.update_block_device_info(1, &info));
+    b.resize_partition("vendor_a", 4096).unwrap();
+    let w = b.export(&mut hasher, &mut out).unwrap();
+    assert_eq!(extents_of(&out[..w], "vendor_a", &mut hasher), [(4096, 8)]);
+
+    // Otherwise the new alignment replaces the stored one and resize uses it.
+    let mut b = MetadataBuilder::from_metadata(&m).unwrap();
+    assert!(b.update_block_device_info(0, &info));
+    b.resize_partition("vendor_a", 4096).unwrap();
+    let w = b.export(&mut hasher, &mut out).unwrap();
+    let exported = parse_metadata(&geom, &out[..w], &mut hasher).unwrap();
+    assert_eq!({ exported.block_devices[0].alignment }, 4096);
+    assert_eq!(extents_of(&out[..w], "vendor_a", &mut hasher), [(2056, 8)]);
+
+    // A zero alignment keeps the stored one, while a non-zero alignment offset replaces it.
+    let mut b = MetadataBuilder::from_metadata(&m).unwrap();
+    assert!(b.update_block_device_info(
+        0,
+        &BlockDeviceInfo { alignment: 0, alignment_offset: 512, ..info }
+    ));
+    let w = b.export(&mut hasher, &mut out).unwrap();
+    let exported = parse_metadata(&geom, &out[..w], &mut hasher).unwrap();
+    assert_eq!({ exported.block_devices[0].alignment }, 1024 * 1024);
+    assert_eq!({ exported.block_devices[0].alignment_offset }, 512);
 }

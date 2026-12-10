@@ -43,6 +43,20 @@ fn try_clone_slice<T: Copy>(src: &[T]) -> Result<Vec<T>, LiblpError> {
     Ok(out)
 }
 
+/// Block device properties reported by the platform, mirroring Android `liblp`'s
+/// `BlockDeviceInfo`. Used by [`MetadataBuilder::update_block_device_info`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockDeviceInfo {
+    /// Size of the block device in bytes.
+    pub size: u64,
+    /// Preferred allocation alignment in bytes (Linux `BLKIOMIN`). `0` keeps the stored value.
+    pub alignment: u32,
+    /// Alignment offset in bytes (Linux `BLKALIGNOFF`). `0` keeps the stored value.
+    pub alignment_offset: u32,
+    /// Logical block size in bytes (Linux `BLKSSZGET`).
+    pub logical_block_size: u32,
+}
+
 /// Owned mutable entry for one logical partition inside [`MetadataBuilder`].
 #[derive(Debug)]
 pub(crate) struct PartitionEntry {
@@ -148,6 +162,31 @@ impl MetadataBuilder {
             groups: try_clone_slice(&metadata.groups)?,
             block_devices: try_clone_slice(&metadata.block_devices)?,
         })
+    }
+
+    /// Refreshes block device `index` from `info`, mirroring Android `liblp`'s
+    /// `MetadataBuilder::UpdateBlockDeviceInfo`: returns `false` without changes if the size
+    /// does not match or the logical block size is incompatible, and otherwise replaces
+    /// `alignment` and `alignment_offset` with the non-zero values from `info`.
+    pub fn update_block_device_info(&mut self, index: usize, info: &BlockDeviceInfo) -> bool {
+        let Some(bdev) = self.block_devices.get_mut(index) else {
+            return false;
+        };
+        if info.size != bdev.size {
+            return false;
+        }
+        if info.logical_block_size == 0
+            || !self.geometry.logical_block_size.is_multiple_of(info.logical_block_size)
+        {
+            return false;
+        }
+        if info.alignment != 0 {
+            bdev.alignment = info.alignment;
+        }
+        if info.alignment_offset != 0 {
+            bdev.alignment_offset = info.alignment_offset;
+        }
+        true
     }
 
     fn find_partition_index(&self, name: &str) -> Option<usize> {
