@@ -20,6 +20,7 @@
 #![no_std]
 
 mod parser;
+mod validation;
 
 use core::fmt::{Display, Formatter};
 use zerocopy::IntoBytes;

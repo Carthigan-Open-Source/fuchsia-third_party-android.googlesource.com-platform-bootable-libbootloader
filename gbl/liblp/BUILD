@@ -81,6 +81,7 @@ rust_library(
     srcs = [
         "src/liblp.rs",
         "src/parser.rs",
+        "src/validation.rs",
     ],
     crate_root = "src/liblp.rs",
     deps = [

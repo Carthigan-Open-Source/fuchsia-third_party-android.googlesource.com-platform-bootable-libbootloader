@@ -21,12 +21,13 @@ use zerocopy::{ByteSlice, FromBytes, Immutable, IntoBytes, KnownLayout, Ref};
 
 use crate::{
     get_backup_geometry_offset, get_backup_metadata_offset, get_geometry_region_size,
-    get_primary_geometry_offset, get_primary_metadata_offset, get_total_metadata_size,
-    partition_name, sha256_bytes, HashOps, LiblpError, LpMetadataBlockDevice, LpMetadataExtent,
-    LpMetadataGeometry, LpMetadataHeader, LpMetadataPartition, LpMetadataPartitionGroup,
-    LpMetadataTableDescriptor, LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE,
-    LP_METADATA_HEADER_MAGIC, LP_METADATA_MAJOR_VERSION, LP_METADATA_MINOR_VERSION_MAX,
-    LP_PARTITION_ATTRIBUTE_MASK, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR, SECTOR_BYTES,
+    get_primary_geometry_offset, get_primary_metadata_offset, partition_name, sha256_bytes,
+    validation::{validate_geometry_limits, validate_metadata_region_fit},
+    HashOps, LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry,
+    LpMetadataHeader, LpMetadataPartition, LpMetadataPartitionGroup, LpMetadataTableDescriptor,
+    LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE, LP_METADATA_HEADER_MAGIC,
+    LP_METADATA_MAJOR_VERSION, LP_METADATA_MINOR_VERSION_MAX, LP_PARTITION_ATTRIBUTE_MASK,
+    LP_TARGET_TYPE_LINEAR, SECTOR_BYTES,
 };
 
 /// Represents the parsed metadata of a `super` partition metadata slot.
@@ -88,21 +89,6 @@ impl<B: ByteSlice> LpMetadata<B> {
     pub fn super_block_device(&self) -> Result<&LpMetadataBlockDevice, LiblpError> {
         self.block_devices.first().ok_or(LiblpError::InvalidTable)
     }
-}
-
-/// Validates geometry fields matching Android `liblp` `ParseGeometry`: `metadata_slot_count`
-/// must be non-zero, `metadata_max_size` must be a multiple of `LP_SECTOR_SIZE`, and the total
-/// metadata region must not overflow 64 bits. `logical_block_size` is intentionally not checked
-/// at parse time.
-fn validate_geometry_limits(geometry: &LpMetadataGeometry) -> Result<(), LiblpError> {
-    if geometry.metadata_slot_count == 0
-        || (geometry.metadata_max_size as usize) < size_of::<LpMetadataHeader>()
-        || !geometry.metadata_max_size.is_multiple_of(LP_SECTOR_SIZE)
-    {
-        return Err(LiblpError::InvalidHeader);
-    }
-    let _ = get_total_metadata_size(geometry.metadata_max_size, geometry.metadata_slot_count)?;
-    Ok(())
 }
 
 /// Verifies the geometry structure's magic, size, and checksum.
@@ -263,15 +249,7 @@ fn build_and_validate_metadata<'a>(
         parse_table(table_buffer, header.block_devices)?;
 
     let super_device = block_devices.first().ok_or(LiblpError::InvalidTable)?;
-    let metadata_region =
-        get_total_metadata_size(geometry.metadata_max_size, geometry.metadata_slot_count)?;
-    let first_logical_byte = super_device
-        .first_logical_sector
-        .checked_mul(SECTOR_BYTES)
-        .ok_or(LiblpError::InvalidTable)?;
-    if metadata_region > first_logical_byte {
-        return Err(LiblpError::InvalidTable);
-    }
+    validate_metadata_region_fit(&geometry, super_device)?;
 
     for part in partitions.iter() {
         if (part.attributes & !LP_PARTITION_ATTRIBUTE_MASK) != 0 {
