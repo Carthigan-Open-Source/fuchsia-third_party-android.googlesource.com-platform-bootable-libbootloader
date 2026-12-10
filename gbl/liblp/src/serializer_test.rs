@@ -19,7 +19,8 @@
 use crate::{resize_partition, AvbHashOps};
 use liblp::{
     parse_metadata, LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LpMetadataPartition,
-    LpMetadataPartitionGroup, LP_PARTITION_ATTR_READONLY, LP_TARGET_TYPE_LINEAR,
+    LpMetadataPartitionGroup, MetadataBuilder, LP_PARTITION_ATTR_READONLY,
+    LP_PARTITION_ATTR_UPDATED, LP_TARGET_TYPE_LINEAR,
 };
 use liblp_testutils::{build_geometry, fixed_name, serialize_slot};
 
@@ -77,4 +78,44 @@ fn export_validates_groups() {
         resize_partition(&over_m, "system_a", 4096, &mut hasher, &mut out),
         Err(LiblpError::InsufficientSpace)
     );
+}
+
+#[test]
+fn clear_partition_updated_attr_clears_only_updated_flag() {
+    let mut hasher = AvbHashOps::default();
+    let geom = build_geometry(&mut hasher, 4096, 2, 4096);
+    let bdevs = [LpMetadataBlockDevice {
+        first_logical_sector: 128,
+        alignment: 4096,
+        alignment_offset: 0,
+        size: 1024 * 1024,
+        partition_name: fixed_name("super"),
+        flags: 0,
+    }];
+    let groups =
+        [LpMetadataPartitionGroup { name: fixed_name("default"), flags: 0, maximum_size: 0 }];
+    let part = |name, attributes| LpMetadataPartition {
+        name: fixed_name(name),
+        attributes,
+        first_extent_index: 0,
+        num_extents: 0,
+        group_index: 0,
+    };
+    let ro = LP_PARTITION_ATTR_READONLY;
+    let parts = [part("system_a", ro | LP_PARTITION_ATTR_UPDATED), part("vendor_a", ro)];
+    let raw = serialize_slot(&mut hasher, 0, &parts, &[], &groups, &bdevs);
+    let m = parse_metadata(&geom, &raw, &mut hasher).unwrap();
+    let mut builder = MetadataBuilder::from_metadata(&m).unwrap();
+
+    assert!(!builder.clear_partition_updated_attr("vendor_a"), "flag not set");
+    assert!(!builder.clear_partition_updated_attr("missing"), "unknown partition");
+    assert!(builder.clear_partition_updated_attr("system_a"));
+    assert!(!builder.clear_partition_updated_attr("system_a"), "flag already cleared");
+
+    // Only the UPDATED flag changes in the exported table.
+    let mut out = vec![0u8; geom.metadata_max_size as usize];
+    let written = builder.export(&mut hasher, &mut out).unwrap();
+    let reparsed = parse_metadata(&geom, &out[..written], &mut hasher).unwrap();
+    assert_eq!({ reparsed.find_partition("system_a").unwrap().attributes }, ro);
+    assert_eq!({ reparsed.find_partition("vendor_a").unwrap().attributes }, ro);
 }

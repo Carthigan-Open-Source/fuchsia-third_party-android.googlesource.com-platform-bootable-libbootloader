@@ -30,8 +30,8 @@ use crate::{
         validate_no_slot_suffixed_block_devices, validate_unique_names,
     },
     HashOps, LiblpError, LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry,
-    LpMetadataPartitionGroup, DEFAULT_GROUP_NAME, LP_MAX_NAME_LEN, LP_TARGET_TYPE_LINEAR,
-    SECTOR_BYTES,
+    LpMetadataPartitionGroup, DEFAULT_GROUP_NAME, LP_MAX_NAME_LEN, LP_PARTITION_ATTR_UPDATED,
+    LP_TARGET_TYPE_LINEAR, SECTOR_BYTES,
 };
 
 mod import;
@@ -214,6 +214,17 @@ impl MetadataBuilder {
             }
         }
         Ok(total)
+    }
+
+    /// Clears `LP_PARTITION_ATTR_UPDATED` on `name` if set; returns whether it changed.
+    pub fn clear_partition_updated_attr(&mut self, name: &str) -> bool {
+        if let Some(idx) = self.find_partition_index(name) {
+            if (self.partitions[idx].attributes & LP_PARTITION_ATTR_UPDATED) != 0 {
+                self.partitions[idx].attributes &= !LP_PARTITION_ATTR_UPDATED;
+                return true;
+            }
+        }
+        false
     }
 
     /// Creates a new empty logical partition in the [`DEFAULT_GROUP_NAME`] group, mirroring
