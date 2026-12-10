@@ -18,10 +18,11 @@
 
 use crate::{super_empty_image, AvbHashOps};
 use liblp::{
-    parse_metadata, parse_super_empty_image, AbSlot, LiblpError, LpMetadataBlockDevice,
-    LpMetadataExtent, LpMetadataGeometry, LpMetadataPartition, LpMetadataPartitionGroup,
-    MetadataBuilder, COW_GROUP_NAME, DEFAULT_GROUP_NAME, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
-    LP_PARTITION_ATTR_READONLY, LP_TARGET_TYPE_LINEAR, SUPER_PARTITION_NAME,
+    parse_metadata, parse_super_empty_image, partition_name, AbSlot, LiblpError,
+    LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataPartition,
+    LpMetadataPartitionGroup, MetadataBuilder, COW_GROUP_NAME, DEFAULT_GROUP_NAME,
+    LP_HEADER_FLAG_VIRTUAL_AB_DEVICE, LP_PARTITION_ATTR_READONLY, LP_TARGET_TYPE_LINEAR,
+    SUPER_PARTITION_NAME,
 };
 use liblp_testutils::{build_geometry, fixed_name, serialize_slot};
 
@@ -157,6 +158,27 @@ fn import_partitions_drops_current_slot_scratch_and_cow_partitions() {
     assert_eq!(imported.partition_size(sys).unwrap(), 0);
     let pd = imported.find_partition("persist_data").unwrap();
     assert_eq!(imported.partition_size(pd).unwrap(), 16 * 1024);
+}
+
+#[test]
+fn import_preserves_partition_matches_import_partitions() {
+    let mut hasher = AvbHashOps::default();
+    let geom = geometry(&mut hasher);
+    let old_raw = old_slot(&mut hasher);
+    let old_meta = parse_metadata(&geom, &old_raw, &mut hasher).unwrap();
+    let builder =
+        builder_for(&mut hasher, 0, &new_parts(), &[], &groups(20 * 1024), &super_bdevs());
+    let preserved = |slot| {
+        old_meta
+            .partitions
+            .iter()
+            .filter(|p| builder.import_preserves_partition(&old_meta, p, slot).unwrap())
+            .map(|p| partition_name(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(preserved(Some(AbSlot::A)), ["persist_data"]);
+    // On a non-A/B device, slot-suffixed partitions are kept too.
+    assert_eq!(preserved(None), ["system_a", "persist_data"]);
 }
 
 #[test]

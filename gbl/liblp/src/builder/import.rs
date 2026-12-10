@@ -168,6 +168,19 @@ impl MetadataBuilder {
             .map_err(|_| LiblpError::IncompatibleLayout)
     }
 
+    /// Returns `true` if [`Self::import_partitions`] keeps `old_part` of `old_meta`, so that
+    /// callers can check the partitions an `update-super` drops or replaces before writing.
+    pub fn import_preserves_partition<B: ByteSlice>(
+        &self,
+        old_meta: &LpMetadata<B>,
+        old_part: &LpMetadataPartition,
+        current_slot: Option<AbSlot>,
+    ) -> Result<bool, LiblpError> {
+        let virtual_ab =
+            ((old_meta.metadata.flags | self.header_flags) & LP_HEADER_FLAG_VIRTUAL_AB_DEVICE) != 0;
+        Self::should_preserve_partition(old_meta, old_part, current_slot, virtual_ab)
+    }
+
     /// Imports the partitions of `old_meta` that fastbootd's `UpdateSuper` preserves (see
     /// `should_preserve_partition`) into `self`, mirroring Android
     /// `MetadataBuilder::ImportPartitions`. `current_slot` is the current A/B slot, or `None` on
@@ -179,12 +192,9 @@ impl MetadataBuilder {
         current_slot: Option<AbSlot>,
     ) -> Result<(), LiblpError> {
         validate_unique_names(&old_meta.partitions, partition_name).map_err(map_non_oom)?;
-        let virtual_ab =
-            ((old_meta.metadata.flags | self.header_flags) & LP_HEADER_FLAG_VIRTUAL_AB_DEVICE) != 0;
-
         let mut preserved = Vec::new();
         for part in old_meta.partitions.iter() {
-            if Self::should_preserve_partition(old_meta, part, current_slot, virtual_ab)? {
+            if self.import_preserves_partition(old_meta, part, current_slot)? {
                 preserved.try_reserve(1).map_err(|_| LiblpError::OutOfMemory)?;
                 preserved.push(part);
             }
