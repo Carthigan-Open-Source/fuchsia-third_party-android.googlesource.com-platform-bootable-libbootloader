@@ -67,13 +67,20 @@ extern "C" {
 /* This flag marks a partition as disabled. It should not be used or mapped. */
 #define LP_PARTITION_ATTR_DISABLED (1 << 3)
 
+/* This flag marks the partition recording the tail of super that is lent to
+ * /data (see LP_DYNAMIC_USERDATA_PARTITION_NAME). It is not mapped on its own,
+ * only as part of /data.
+ */
+#define LP_PARTITION_ATTR_DYNDATA (1 << 4)
+
 /* Mask that defines all valid attributes. When changing this, make sure to
  * update ParseMetadata().
  */
 #define LP_PARTITION_ATTRIBUTE_MASK_V0 \
   (LP_PARTITION_ATTR_READONLY | LP_PARTITION_ATTR_SLOT_SUFFIXED)
-#define LP_PARTITION_ATTRIBUTE_MASK_V1 \
-  (LP_PARTITION_ATTR_UPDATED | LP_PARTITION_ATTR_DISABLED)
+#define LP_PARTITION_ATTRIBUTE_MASK_V1                      \
+  (LP_PARTITION_ATTR_UPDATED | LP_PARTITION_ATTR_DISABLED | \
+   LP_PARTITION_ATTR_DYNDATA)
 #define LP_PARTITION_ATTRIBUTE_MASK \
   (LP_PARTITION_ATTRIBUTE_MASK_V0 | LP_PARTITION_ATTRIBUTE_MASK_V1)
 
@@ -93,6 +100,9 @@ extern "C" {
  *     +--------------------+
  */
 #define LP_METADATA_DEFAULT_PARTITION_NAME "super"
+
+/* Logical partition recording the tail of super that is lent to /data. */
+#define LP_DYNAMIC_USERDATA_PARTITION_NAME "dyndata"
 
 /* Size of a sector is always 512 bytes for compatibility with the Linux kernel.
  */
