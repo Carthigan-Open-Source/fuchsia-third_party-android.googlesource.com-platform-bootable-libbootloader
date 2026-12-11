@@ -117,6 +117,12 @@ impl From<core::str::Utf8Error> for Error {
     }
 }
 
+impl From<core::fmt::Error> for Error {
+    fn from(_: core::fmt::Error) -> Self {
+        Self::Other(Some("Failed to format fastboot message"))
+    }
+}
+
 /// Result type for fastboot operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -746,7 +752,10 @@ impl Downloader for RamDownloader<'_> {
 }
 
 impl InfoSender for RamDownloader<'_> {
-    async fn send_formatted_info<F: FnOnce(&mut dyn Write)>(&mut self, _: F) -> Result<()> {
+    async fn send_formatted_info<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
+        &mut self,
+        _: F,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -761,8 +770,11 @@ macro_rules! fastboot_msg {
     ( $arr:expr, $msg_type:expr, $( $x:expr ),* $(,)? ) => {
         {
             let mut formatted_bytes = FormattedBytes::new(&mut $arr[..]);
-            write!(formatted_bytes, $msg_type).unwrap();
-            write!(formatted_bytes, $($x,)*).unwrap();
+            formatted_bytes.append($msg_type.as_bytes());
+            // This can't fail: `Display` impls are only allowed to propagate errors from the
+            // writer, and this writer (`FormattedBytes`) is infallible as it truncates any buffer
+            // overruns.
+            write!(formatted_bytes, $($x,)*).expect("Failed to format fastboot message");
             let raw_size = formatted_bytes.size();
             let size = utf8_prefix_len(&$arr[..raw_size]);
             &mut $arr[..size]
@@ -806,12 +818,18 @@ pub trait InfoSender {
     ///
     /// # Args:
     ///
-    /// * `cb`: A closure provided by the caller for constructing the formatted message.
-    async fn send_formatted_info<F: FnOnce(&mut dyn Write)>(&mut self, cb: F) -> Result<()>;
+    /// * `cb`: A closure provided by the caller for constructing the formatted message. It should
+    ///   return the result of writing to the given writer, e.g. from `write!()`, so it only fails
+    ///   if the writer does. Implementations must return any error from `cb` without sending the
+    ///   message.
+    async fn send_formatted_info<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
+        &mut self,
+        cb: F,
+    ) -> Result<()>;
 
     /// Sends a Fastboot "INFO<`msg`>" packet.
     async fn send_info(&mut self, msg: &str) -> Result<()> {
-        self.send_formatted_info(|w| write!(w, "{}", msg).unwrap()).await
+        self.send_formatted_info(|w| w.write_str(msg)).await
     }
 }
 
@@ -821,15 +839,21 @@ pub trait OkaySender {
     ///
     /// # Args:
     ///
-    /// * `cb`: A closure provided by the caller for constructing the formatted message.
-    async fn send_formatted_okay<F: FnOnce(&mut dyn Write)>(self, cb: F) -> Result<()>;
+    /// * `cb`: A closure provided by the caller for constructing the formatted message. It should
+    ///   return the result of writing to the given writer, e.g. from `write!()`, so it only fails
+    ///   if the writer does. Implementations must return any error from `cb` without sending the
+    ///   message.
+    async fn send_formatted_okay<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
+        self,
+        cb: F,
+    ) -> Result<()>;
 
     /// Sends a fastboot OKAY<msg> packet. `Self` is consumed.
     async fn send_okay(self, msg: &str) -> Result<()>
     where
         Self: Sized,
     {
-        self.send_formatted_okay(|w| write!(w, "{}", msg).unwrap()).await
+        self.send_formatted_okay(|w| w.write_str(msg)).await
     }
 }
 
@@ -839,15 +863,21 @@ pub trait FailSender {
     ///
     /// # Args:
     ///
-    /// * `cb`: A closure provided by the caller for constructing the formatted message.
-    async fn send_formatted_fail<F: FnOnce(&mut dyn Write)>(self, cb: F) -> Result<()>;
+    /// * `cb`: A closure provided by the caller for constructing the formatted message. It should
+    ///   return the result of writing to the given writer, e.g. from `write!()`, so it only fails
+    ///   if the writer does. Implementations must return any error from `cb` without sending the
+    ///   message.
+    async fn send_formatted_fail<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
+        self,
+        cb: F,
+    ) -> Result<()>;
 
     /// Sends a fastboot FAIL<msg> packet. `Self` is consumed.
     async fn send_fail(self, msg: &str) -> Result<()>
     where
         Self: Sized,
     {
-        self.send_formatted_fail(|w| write!(w, "{}", msg).unwrap()).await
+        self.send_formatted_fail(|w| w.write_str(msg)).await
     }
 }
 
@@ -937,15 +967,16 @@ impl<'a, T: Transport> Responder<'a, T> {
     ///
     /// # Args:
     ///
-    /// * `cb`: A closure provided by the caller for constructing the formatted message.
-    async fn send_formatted_msg<F: FnOnce(&mut dyn Write)>(
+    /// * `cb`: A closure provided by the caller for constructing the formatted message. Any error
+    ///   from `cb` is returned without sending the message.
+    async fn send_formatted_msg<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
         &mut self,
         msg_type: &str,
         cb: F,
     ) -> Result<()> {
         let mut formatted_bytes = FormattedBytes::new(&mut self.buffer);
-        write!(formatted_bytes, "{}", msg_type).unwrap();
-        cb(&mut formatted_bytes);
+        formatted_bytes.append(msg_type.as_bytes());
+        cb(&mut formatted_bytes)?;
         let raw_size = formatted_bytes.size();
         let size = utf8_prefix_len(&self.buffer[..raw_size]);
         self.send_buffer(size).await
@@ -953,7 +984,7 @@ impl<'a, T: Transport> Responder<'a, T> {
 
     /// Sends a fastboot DATA message.
     async fn send_data_message(&mut self, data_size: u32) -> Result<()> {
-        self.send_formatted_msg("DATA", |v| write!(v, "{:08x}", data_size).unwrap()).await
+        self.send_formatted_msg("DATA", |v| write!(v, "{:08x}", data_size)).await
     }
 }
 
@@ -966,9 +997,11 @@ impl<'a, T: Transport> VarInfoSender for &mut Responder<'a, T> {
     ) -> Result<()> {
         // Sends a "INFO<var>:<':'-separated args>:<val>" packet to the host.
         self.send_formatted_msg("INFO", |v| {
-            write!(v, "{}", name).unwrap();
-            args.into_iter().for_each(|arg| write!(v, ":{}", arg).unwrap());
-            write!(v, ": {}", val).unwrap();
+            write!(v, "{}", name)?;
+            for arg in args {
+                write!(v, ":{}", arg)?;
+            }
+            write!(v, ": {}", val)
         })
         .await
     }
@@ -995,13 +1028,19 @@ macro_rules! reply_fail {
 }
 
 impl<T: Transport> InfoSender for &mut Responder<'_, T> {
-    async fn send_formatted_info<F: FnOnce(&mut dyn Write)>(&mut self, cb: F) -> Result<()> {
+    async fn send_formatted_info<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
+        &mut self,
+        cb: F,
+    ) -> Result<()> {
         self.send_formatted_msg("INFO", cb).await
     }
 }
 
 impl<T: Transport> OkaySender for &mut Responder<'_, T> {
-    async fn send_formatted_okay<F: FnOnce(&mut dyn Write)>(self, cb: F) -> Result<()> {
+    async fn send_formatted_okay<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
+        self,
+        cb: F,
+    ) -> Result<()> {
         if !self.allow_result_message {
             return Err(Error::InvalidInput);
         }
@@ -1011,7 +1050,10 @@ impl<T: Transport> OkaySender for &mut Responder<'_, T> {
 }
 
 impl<T: Transport> FailSender for &mut Responder<'_, T> {
-    async fn send_formatted_fail<F: FnOnce(&mut dyn Write)>(self, cb: F) -> Result<()> {
+    async fn send_formatted_fail<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
+        self,
+        cb: F,
+    ) -> Result<()> {
         if !self.allow_result_message {
             return Err(Error::InvalidInput);
         }
@@ -1119,7 +1161,7 @@ pub mod test_utils {
     }
 
     impl<'a> InfoSender for TestUploadBuilder<'a> {
-        async fn send_formatted_info<F: FnOnce(&mut dyn Write)>(
+        async fn send_formatted_info<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
             &mut self,
             _: F,
         ) -> Result<(), Error> {
@@ -1134,7 +1176,7 @@ pub mod test_utils {
     impl Uploader for TestUploader<'_> {
         async fn upload(&mut self, data: &[u8]) -> Result<(), Error> {
             self.1[self.0..][..data.len()].copy_from_slice(data);
-            self.0 = self.0.checked_add(data.len()).unwrap();
+            self.0 = self.0.checked_add(data.len()).expect("Upload size overflows usize");
             Ok(())
         }
     }
@@ -1145,11 +1187,14 @@ pub mod test_utils {
 ///
 /// Returns the iterator and the string length.
 fn cmd_to_c_string_args(cmd: &mut [u8]) -> (impl Iterator<Item = &CStr> + Clone, usize) {
-    let end = cmd.iter().position(|v| *v == 0).unwrap();
+    let end = cmd.iter().position(|v| *v == 0).expect("Fastboot command is not NUL-terminated");
     // Replace ':' with NULL.
     cmd.iter_mut().filter(|v| **v == b':').for_each(|v| *v = 0);
     (
-        cmd[..end + 1].split_inclusive(|v| *v == 0).map(|v| CStr::from_bytes_until_nul(v).unwrap()),
+        // Every piece ends with the NUL that `split_inclusive()` split on.
+        cmd[..end + 1].split_inclusive(|v| *v == 0).map(|v| {
+            CStr::from_bytes_until_nul(v).expect("Fastboot argument is not NUL-terminated")
+        }),
         end,
     )
 }
@@ -1652,7 +1697,7 @@ pub async fn process_next_command(
         }
     }
     packet[..cmd_len].iter_mut().filter(|v| **v == 0).for_each(|v| *v = b':');
-    let cmd_str = from_utf8(&packet[..cmd_size]).unwrap();
+    let cmd_str = from_utf8(&packet[..cmd_size])?;
     let mut args = cmd_str.split(':');
     let Some(cmd) = args.next() else {
         let mut fail_packet = [0u8; 24];
@@ -1681,11 +1726,15 @@ pub async fn process_next_command(
         "set_active" => set_active(args, transport, fb_impl).await,
         "snapshot-update" => snapshot_update(cmd_str, transport, fb_impl).await,
         "upload" => upload(transport, fb_impl).await,
-        _ if cmd_str.starts_with("flashing ") => {
-            flashing(cmd_str.strip_prefix("flashing ").unwrap(), transport, fb_impl).await
+        _ => {
+            if let Some(args) = cmd_str.strip_prefix("flashing ") {
+                flashing(args, transport, fb_impl).await
+            } else if let Some(args) = cmd_str.strip_prefix("oem ") {
+                oem(args, transport, fb_impl).await
+            } else {
+                transport.send_packet(fastboot_fail!(packet, "Command not found")).await
+            }
         }
-        _ if cmd_str.starts_with("oem ") => oem(&cmd_str[4..], transport, fb_impl).await,
-        _ => transport.send_packet(fastboot_fail!(packet, "Command not found")).await,
     }?;
     Ok(false)
 }
@@ -1801,7 +1850,7 @@ mod test {
 
     impl<T: InfoSender> TestInfoSender for T {
         fn send_info(&mut self, msg: &dyn Display) -> Result<()> {
-            block_on(self.send_formatted_info(|v| write!(v, "{msg}").unwrap()))
+            block_on(self.send_formatted_info(|v| write!(v, "{msg}")))
         }
     }
 

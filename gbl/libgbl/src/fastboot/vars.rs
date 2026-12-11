@@ -319,9 +319,10 @@ where
         out: &'s mut [u8],
     ) -> CommandResult<&'s str> {
         let args_str = args.clone().map(|v| v.to_str());
-        // Checks that all arguments are valid str first.
+        // Rejects the request if any argument isn't valid UTF-8.
         args_str.clone().find(|v| v.is_err()).unwrap_or(Ok(""))?;
-        let args_str = args_str.map(|v| v.unwrap());
+        // All arguments were checked above, so this keeps all of them.
+        let args_str = args_str.filter_map(|v| v.ok());
         let name_str = name.to_str()?;
         let sz = match self.get_var_native(gbl_ops, name_str, args_str, None, false, out).await? {
             Some(sz) => sz,

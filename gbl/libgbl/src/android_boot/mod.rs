@@ -613,7 +613,11 @@ impl<'a> BootBuffer<'a> {
         ramdisk: &'a mut [u8],
         fdt: &'a mut [u8],
     ) -> Self {
-        let boot_items = BootItemContainer::new(buffer);
+        let mut boot_items = BootItemContainer::new(buffer);
+        // Starts with no boot items, so stale data in the buffer can't be mistaken for boot items.
+        // This only fails if the buffer is too small for a container header, in which case it
+        // can't hold any boot items.
+        let _ = boot_items.init();
         Self { boot_items, kernel, ramdisk, fdt }
     }
 
@@ -1511,6 +1515,18 @@ pub(crate) mod tests {
             EXPECTED_V2_CMDLINE,
             TestVbmetaKey::Rsa4096,
         )
+    }
+
+    #[test]
+    fn test_boot_buffer_ignores_stale_boot_items() {
+        // A general load buffer left with a valid-looking container, e.g. from a previous boot.
+        let mut general = vec![0u8; 4096];
+        let mut stale = BootItemContainer::new(&mut general[..]);
+        stale.init().unwrap();
+        stale.append_item(BootItem::Cmdline, b"stale").unwrap();
+
+        let mut boot_buffer = BootBuffer::new(&mut general[..], &mut [], &mut [], &mut []);
+        assert_eq!(boot_buffer.boot_items().iter().count(), 0);
     }
 
     #[test]
