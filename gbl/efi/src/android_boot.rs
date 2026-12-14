@@ -158,7 +158,7 @@ pub fn efi_android_boot(
                         // the expectation that the EFI memory map is mostly sorted. This strikes a
                         // balance between time efficiency and compaction.
                         if idx != 0
-                            && (e820_entries[idx - 1].type_ == cur_type)
+                            && (e820_entries[idx - 1].r#type == cur_type)
                             && ((e820_entries[idx - 1].addr + e820_entries[idx - 1].size)
                                 == mem.physical_start)
                         {
@@ -168,10 +168,10 @@ pub fn efi_android_boot(
                                 return Err(Error::MemoryMapCallbackError(-1));
                             }
 
-                            e820_entries[idx] = boot::x86::e820entry {
+                            e820_entries[idx] = boot::x86::E820Entry {
                                 addr: mem.physical_start,
                                 size: mem.number_of_pages * EFI_PAGE_SIZE,
-                                type_: cur_type,
+                                r#type: cur_type,
                             };
                             idx += 1;
                         }
