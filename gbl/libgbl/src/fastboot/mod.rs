@@ -80,7 +80,7 @@ use libgblutils::{
 };
 use libutils::{
     constants::{KiB, MiB},
-    next_arg, FormattedBytes, FromHexStr,
+    next_arg, FormattedBytes, FromHexStr, InfallibleCast,
 };
 use safemath::SafeNum;
 use trace::{gbl_trace_get_enable, TraceGuard};
@@ -510,8 +510,8 @@ impl GblFastbootResult {
         let LoadedImageInfo::Fuchsia { zbi_items, kernel, .. } = &self.loaded_image_info else {
             return None;
         };
-        let zbi_items = sub_slice_range(&load.as_ptr_range(), zbi_items).unwrap();
-        let kernel = sub_slice_range(&load.as_ptr_range(), kernel).unwrap();
+        let zbi_items = sub_slice_range(&load.as_ptr_range(), zbi_items)?;
+        let kernel = sub_slice_range(&load.as_ptr_range(), kernel)?;
         let (zbi_items_buf, rem) = load[zbi_items.start..].split_at_mut(zbi_items.len());
         let (kernel_buf, _) = rem[kernel.start - zbi_items.end..].split_at_mut(kernel.len());
         Some((zbi_items_buf, kernel_buf))
@@ -989,16 +989,14 @@ where
         blk_id: Option<usize>,
         resolve_mode: ResolveMode,
     ) -> Result<(Option<&'s str>, ArrayVec<(usize, Partition), MAX_IO_PARTS>), Error> {
-        match self.find_partition(target, blk_id) {
+        match (self.find_partition(target, blk_id), target) {
             // If there is an exact match, use it.
-            Ok(block_id_and_part) => {
+            (Ok(block_id_and_part), _) => {
                 let basename = target.map(|name| strip_device_slot_suffix(gbl_ops, name));
                 Ok((basename, [block_id_and_part].into_iter().collect()))
             }
             // If we didn't match but have a target name, check for slot suffixes.
-            Err(Error::PartitionNotFound) if target.is_some() => {
-                let target = target.unwrap();
-
+            (Err(Error::PartitionNotFound), Some(target)) => {
                 // Without slotting there are no slotted variants to resolve `target` to.
                 let Some(slot_count) = vars::slot_count_if_supported(gbl_ops)? else {
                     return Err(Error::PartitionNotFound);
@@ -1056,7 +1054,7 @@ where
                 Ok((Some(base), res))
             }
             // Failed to find the partition.
-            Err(e) => Err(e),
+            (Err(e), _) => Err(e),
         }
     }
 
@@ -1347,7 +1345,7 @@ where
             if new_num_tasks != num_tasks {
                 if let Err(e) = responder
                     .send_formatted_info(|f| {
-                        write!(f, "{tag} waiting on {new_num_tasks} I/O task(s)").unwrap()
+                        write!(f, "{tag} waiting on {new_num_tasks} I/O task(s)")
                     })
                     .await
                 {
@@ -1424,9 +1422,7 @@ where
         {
             gbl_println!(gbl_ops, "Warning: Failed to update BCB in misc partition: {e}");
             responder
-                .send_formatted_info(|f| {
-                    let _ = write!(f, "Warning: Failed to update misc BCB ({e})");
-                })
+                .send_formatted_info(|f| write!(f, "Warning: Failed to update misc BCB ({e})"))
                 .await?;
             return Ok(false);
         }
@@ -1461,7 +1457,7 @@ where
         })
         .await
         .0
-        .unwrap()
+        .expect("Reading the Virtual A/B message did not complete")
     }
 
     /// Reads the `MiscVirtualAbMessage` from `misc` if Virtual A/B metadata is present and
@@ -1542,7 +1538,7 @@ where
             })
             .await
             .0
-            .unwrap()?;
+            .expect("Writing the Virtual A/B message did not complete")?;
         }
         Ok(())
     }
@@ -1764,8 +1760,8 @@ where
             kernel: kernel.attributes().raw_size,
         };
         resp.send_formatted_info(|f| match slot {
-            Some(s) => write!(f, "Boot image as Android slot {}", s.suffix.as_char()).unwrap(),
-            None => write!(f, "Boot image as Android slotless").unwrap(),
+            Some(s) => write!(f, "Boot image as Android slot {}", s.suffix.as_char()),
+            None => write!(f, "Boot image as Android slotless"),
         })
         .await?;
         Ok(())
@@ -1800,20 +1796,15 @@ where
             kernel: kernel.as_ptr_range(),
             slot,
         };
-        resp.send_formatted_info(|f| {
-            write!(f, "Boot image as Fuchsia slot {}", char::from(slot)).unwrap()
-        })
-        .await?;
+        resp.send_formatted_info(|f| write!(f, "Boot image as Fuchsia slot {}", char::from(slot)))
+            .await?;
         Ok(())
     }
 
     /// Helper for dumping all partition info
     async fn oem_dump_partition_info(&mut self, mut resp: impl InfoSender) -> CommandResult<()> {
         let disks = self.disks;
-        resp.send_formatted_info(|f| {
-            write!(f, "<block ID>: <partition>, <range>, <size>").unwrap()
-        })
-        .await?;
+        resp.send_formatted_info(|f| write!(f, "<block ID>: <partition>, <range>, <size>")).await?;
         for (idx, blk) in disks.iter().enumerate() {
             for ptn_idx in 0..blk.num_partitions().unwrap_or(0) {
                 let ptn = blk.get_partition_by_idx(ptn_idx)?;
@@ -1822,7 +1813,7 @@ where
                 let (start, end) = ptn.absolute_range()?;
                 // Format  block ID, <partition name>, <range>, <size>
                 resp.send_formatted_info(|f| {
-                    write!(f, "{idx}: {part}, [{start:#x}, {end:#x}), {sz:#x}").unwrap()
+                    write!(f, "{idx}: {part}, [{start:#x}, {end:#x}), {sz:#x}")
                 })
                 .await?;
             }
@@ -1949,11 +1940,8 @@ where
             return Err("Cannot upload more than 0x7fffffff bytes of data".into());
         }
 
-        responder
-            .send_formatted_info(|v| write!(v, "Uploading {} bytes...", total).unwrap())
-            .await?;
-        // `total` already checked to be no more than 0x7fffffff.
-        let mut uploader = responder.initiate_upload(total.try_into().unwrap()).await?;
+        responder.send_formatted_info(|v| write!(v, "Uploading {} bytes...", total)).await?;
+        let mut uploader = responder.initiate_upload(total.try_into()?).await?;
         let mut left = total;
         let mut read_len: CommandResult<usize> = Ok(0);
         while left > 0 {
@@ -2144,7 +2132,7 @@ where
         let mut task = Task::new(
             match is_sparse_image(&data[..sz]) {
                 Ok(v) => TaskWorkload::FlashSparse(part_io.sub(0, v.data_size())?, data, sz),
-                _ => TaskWorkload::Flash(part_io.sub(0, sz.try_into().unwrap())?, data, sz),
+                _ => TaskWorkload::Flash(part_io.sub(0, sz.cast())?, data, sz),
             },
             |f| write!(f, "flash:{part}"),
         );
@@ -2193,7 +2181,7 @@ where
         let expected_crc = self.state.expected_download_crc.take();
         self.state.get_download_buffer().await;
         let Self { gbl_ops, state } = self;
-        let buf = &mut state.current_download_buffer.as_mut().unwrap()[..];
+        let buf = &mut state.current_download_buffer.as_mut().expect("No download buffer")[..];
         let res = async {
             let total = responder.total();
             if total > buf.len() {
@@ -2259,7 +2247,7 @@ where
                 self.state.gbl_trace.as_ref().map(|(b, s)| &b[..*s]).ok_or("Trace unavailable")?
             }
         };
-        let mut uploader = responder.initiate_upload(data.len().try_into().unwrap()).await?;
+        let mut uploader = responder.initiate_upload(data.len().try_into()?).await?;
         Ok(uploader.upload(data).await?)
     }
 
@@ -2284,9 +2272,7 @@ where
         let (mut read_buf, mut send_buf) = buffer.split_at_mut(batch_sz);
         let end = u64::try_from(SafeNum::from(offset) + size)?;
         let (mut read_off, mut upload_off) = (offset, offset);
-        responder
-            .send_formatted_info(|v| write!(v, "Uploading {} bytes...", size).unwrap())
-            .await?;
+        responder.send_formatted_info(|v| write!(v, "Uploading {} bytes...", size)).await?;
         let mut uploader = responder.initiate_upload(size).await?;
         while upload_off < end {
             let to_send = min(usize::try_from(end - read_off)?, batch_sz);
@@ -2391,7 +2377,7 @@ where
                 self.state.disks.get(id).ok_or("Out of range")?;
                 self.state.default_block = Some(id);
                 responder
-                    .send_formatted_info(|f| write!(f, "Default block device: {id:#x}").unwrap())
+                    .send_formatted_info(|f| write!(f, "Default block device: {id:#x}"))
                     .await?;
                 Ok(())
             }
@@ -2677,10 +2663,8 @@ where
             }
             GsiCommand::Status => {
                 let active_slot = gsi.active_slot()?;
-                responder.send_formatted_info(|f| write!(f, "{status:?}").unwrap()).await?;
-                responder
-                    .send_formatted_info(|f| write!(f, "Active slot: {active_slot}").unwrap())
-                    .await?;
+                responder.send_formatted_info(|f| write!(f, "{status:?}")).await?;
+                responder.send_formatted_info(|f| write!(f, "Active slot: {active_slot}")).await?;
             }
         }
 
@@ -3251,19 +3235,19 @@ pub(crate) mod test {
     }
 
     impl InfoSender for &TestResponder {
-        async fn send_formatted_info<F: FnOnce(&mut dyn Write)>(
+        async fn send_formatted_info<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
             &mut self,
             cb: F,
         ) -> fastboot::Result<()> {
             let mut msg: String = "".into();
-            cb(&mut msg);
+            cb(&mut msg)?;
             self.info_messages.try_lock().unwrap().push(msg);
             Ok(())
         }
     }
 
     impl OkaySender for &TestResponder {
-        async fn send_formatted_okay<F: FnOnce(&mut dyn Write)>(
+        async fn send_formatted_okay<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
             self,
             _: F,
         ) -> fastboot::Result<()> {
@@ -3273,7 +3257,7 @@ pub(crate) mod test {
     }
 
     impl FailSender for &TestResponder {
-        async fn send_formatted_fail<F: FnOnce(&mut dyn Write)>(
+        async fn send_formatted_fail<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
             self,
             _: F,
         ) -> fastboot::Result<()> {

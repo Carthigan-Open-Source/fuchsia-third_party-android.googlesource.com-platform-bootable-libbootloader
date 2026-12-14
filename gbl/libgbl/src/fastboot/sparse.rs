@@ -16,6 +16,7 @@ use super::MAX_FILL_CHUNK_SIZE;
 use core::{
     cmp::{max, min},
     mem::size_of,
+    num::NonZeroU32,
 };
 use liberror::Error;
 use static_assertions::const_assert;
@@ -109,9 +110,8 @@ struct FillInfo {
 
 impl FillInfo {
     /// Creates an instance that represents filling a number of blocks.
-    fn new_fill(blocks: u32, value: u32) -> Self {
-        assert_ne!(blocks, 0, "Sparse fill of zero blocks");
-        Self { fill_blocks: blocks, fill_value_or_skip_blocks: value }
+    fn new_fill(blocks: NonZeroU32, value: u32) -> Self {
+        Self { fill_blocks: blocks.get(), fill_value_or_skip_blocks: value }
     }
 
     /// Creates an instance that represents skipping a number of blocks.
@@ -171,11 +171,13 @@ pub async fn write_sparse_image(
             CHUNK_TYPE_RAW => {
                 writer.write(write_offset, get_mut(payload, 0, to_usize(payload_sz)?)?).await?;
             }
-            CHUNK_TYPE_FILL if header.chunk_sz != 0 => {
+            CHUNK_TYPE_FILL => {
+                let blocks =
+                    NonZeroU32::new(header.chunk_sz).ok_or("Sparse fill chunk has zero blocks")?;
                 let fill_bytes: [u8; 4] =
                     get_mut(payload, 0, 4)?.try_into().map_err(|_| ERR_IMAGE_SIZE)?;
                 let fill_val = u32::from_le_bytes(fill_bytes);
-                fill = FillInfo::new_fill(header.chunk_sz, fill_val);
+                fill = FillInfo::new_fill(blocks, fill_val);
             }
             CHUNK_TYPE_DONT_CARE | CHUNK_TYPE_CRC32 => {}
             _ => return Err("Invalid Chunk Type".into()),
@@ -394,6 +396,34 @@ mod test {
         copy_to(&sparse_header, &mut sparse[..]);
         let mut out = vec![0u8; 100 * 1024];
         assert!(block_on(write_sparse_image(&mut sparse[..], len, &mut out)).is_err());
+    }
+
+    #[test]
+    fn test_sparse_fill_of_zero_blocks_is_rejected() {
+        let hdr = SparseHeader {
+            magic: HEADER_MAGIC,
+            major_version: SPARSE_HEADER_MAJOR_VER,
+            minor_version: SPARSE_HEADER_MINOR_VER,
+            file_hdr_sz: u16::try_from(size_of::<SparseHeader>()).unwrap(),
+            chunk_hdr_sz: u16::try_from(size_of::<ChunkHeader>()).unwrap(),
+            blk_sz: 4096,
+            total_blks: 1,
+            total_chunks: 1,
+            image_checksum: 0,
+        };
+        let chunk = ChunkHeader {
+            chunk_type: CHUNK_TYPE_FILL,
+            reserved1: 0,
+            chunk_sz: 0,
+            total_sz: u32::try_from(size_of::<ChunkHeader>() + size_of::<u32>()).unwrap(),
+        };
+        let img_size = size_of::<SparseHeader>() + size_of::<ChunkHeader>() + size_of::<u32>();
+        let mut buf = vec![0u8; 4096];
+        buf[..size_of::<SparseHeader>()].clone_from_slice(hdr.as_bytes());
+        buf[size_of::<SparseHeader>()..][..size_of::<ChunkHeader>()]
+            .clone_from_slice(chunk.as_bytes());
+        let mut out = vec![0u8; 4096];
+        assert!(block_on(write_sparse_image(&mut buf, img_size, &mut out)).is_err());
     }
 
     #[test]

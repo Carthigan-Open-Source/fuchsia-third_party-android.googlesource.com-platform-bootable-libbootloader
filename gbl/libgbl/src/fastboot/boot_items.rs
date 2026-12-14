@@ -174,7 +174,15 @@ impl<'a> BootItemContainer<'a> {
     }
 
     /// Splits out the unused part of the buffer.
+    ///
+    /// Initializes the container first if it isn't valid, so the unused part never overlaps the
+    /// container header, and data written there can't be mistaken for boot items.
     pub(crate) fn split_unused(&mut self) -> &'a mut [u8] {
+        if self.check_valid().is_err() {
+            // This only fails if the buffer is too small for a container header, in which case
+            // the whole buffer is unused.
+            let _ = self.init();
+        }
         match parse_checked(&self.0[..]).map(|(v, _)| v.total_size) {
             Ok(total_size) => {
                 let (buffer, unused) = take(&mut self.0)
@@ -189,18 +197,20 @@ impl<'a> BootItemContainer<'a> {
     /// Encode a data blob as base64 and appends as a bootconfig.
     ///
     /// Format is "gbl.blob.<tag>=<base64 encoded blob>"
+    ///
+    /// Returns an error if the container is invalid or doesn't have enough space for the blob.
     pub(crate) fn append_blob(&mut self, tag: &str, data: &[u8]) -> Result<(), Error> {
         let sz_needed = (SafeNum::from(data.len()) + 2) / 3 * 4;
         self.append_with(|buf| {
             let mut b = libutils::FormattedBytes::new(buf);
-            write!(&mut b, "gbl.blob.{tag}=").unwrap();
+            write!(&mut b, "gbl.blob.{tag}=")?;
             let off = b.size();
             let buf = &mut b.buffer()[off..];
             let sz_needed = usize::try_from(sz_needed + off).ok();
             let sz = general_purpose::STANDARD
                 .encode_slice(data, &mut buf[..])
                 .map_err(|_| Error::BufferTooSmall(sz_needed))?;
-            Ok((BootItem::Bootconfig, sz.checked_add(off).unwrap()))
+            Ok((BootItem::Bootconfig, (SafeNum::from(sz) + off).try_into()?))
         })
     }
 }
@@ -214,9 +224,14 @@ impl<'a> Iterator for BootItemContainerIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (header, payload) = Ref::<_, BootItemHeader>::from_prefix(self.0).ok()?;
-        let (payload, next) = payload.split_at(header.payload_size);
+        // Items are only written by `BootItemContainer::append_with()`, which sets a valid type and
+        // a size that fits in the container, so these can't fail.
+        let (payload, next) = payload
+            .split_at_checked(header.payload_size)
+            .expect("Boot item size exceeds container");
+        let item_type = header.item_type.try_into().expect("Invalid boot item type");
         self.0 = next;
-        Some((header.item_type.try_into().unwrap(), payload))
+        Some((item_type, payload))
     }
 }
 
@@ -280,6 +295,49 @@ mod test {
         let mut container = BootItemContainer::new(&mut buffer[..]);
         assert_eq!(container.iter().collect::<Vec<_>>(), vec![]);
         assert!(container.append_item(BootItem::Cmdline, b"a").is_err());
+    }
+
+    /// Returns the bytes of a valid container holding one Cmdline item.
+    fn fake_container_bytes() -> Vec<u8> {
+        let mut fake = vec![0u8; 256];
+        let mut container = BootItemContainer::new(&mut fake[..]);
+        container.init().unwrap();
+        container.append_item(BootItem::Cmdline, b"injected").unwrap();
+        fake
+    }
+
+    #[test]
+    fn test_get_unused_excludes_header_of_uninit_container() {
+        let fake = fake_container_bytes();
+        let mut buffer = vec![0u8; 4096];
+        let mut container = BootItemContainer::new(&mut buffer[..]);
+        let unused = container.get_unused();
+        assert_eq!(unused.len(), 4096 - size_of::<BootItemContainerHeader>());
+        unused[..fake.len()].clone_from_slice(&fake);
+        assert_eq!(container.iter().collect::<Vec<_>>(), vec![]);
+    }
+
+    #[test]
+    fn test_get_unused_writes_cannot_create_items() {
+        let fake = fake_container_bytes();
+        let mut buffer = vec![0u8; 4096];
+        let mut container = BootItemContainer::new(&mut buffer[..]);
+        container.init().unwrap();
+        container.append_item(BootItem::Bootconfig, b"real").unwrap();
+        container.get_unused()[..fake.len()].clone_from_slice(&fake);
+        assert_eq!(
+            container.iter().collect::<Vec<_>>(),
+            vec![(BootItem::Bootconfig, b"real" as _)]
+        );
+    }
+
+    #[test]
+    fn test_split_unused_excludes_header_of_uninit_container() {
+        let fake = fake_container_bytes();
+        let mut buffer = vec![0u8; 4096];
+        let mut container = BootItemContainer::new(&mut buffer[..]);
+        container.split_unused()[..fake.len()].clone_from_slice(&fake);
+        assert_eq!(container.iter().collect::<Vec<_>>(), vec![]);
     }
 
     #[test]
