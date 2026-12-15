@@ -3207,112 +3207,21 @@ pub(crate) mod test {
         ABR_DATA_SIZE,
     };
     use core::{
-        num::NonZeroU64,
         ops::Deref,
         pin::{pin, Pin},
     };
-    use fastboot::{test_utils::TestUploadBuilder, CommandExecType, MAX_RESPONSE_SIZE};
+    use fastboot::CommandExecType;
+    use fastboot_test_utils::{
+        check_var, check_var_failure, fetch, make_expected_tcp_out, make_expected_transport_out,
+        set_download, SharedTestListener, SlicedTestListener, TestResponder, TestUploadBuilder,
+        TestVarSender, TEST_SLICE_256K,
+    };
     use gbl_async::{block_on, poll, poll_n_times};
     use gbl_storage::{new_gpt_max, GPT_GUID_LEN};
     use libbuild_number::BUILD_NUMBER;
     use liberror::Error;
     use libtestutils::AlignedBuffer;
-    use spin::{Mutex, Spin};
-    use std::{
-        cell::RefCell,
-        collections::{HashMap, VecDeque},
-        ffi::CString,
-        io::Read,
-    };
-
-    type MutexGuard<'a, T> = spin::MutexGuard<'a, T, Spin>;
-
-    /// A test implementation of [InfoSender] and [OkaySender].
-    #[derive(Default)]
-    struct TestResponder {
-        okay_sent: Mutex<bool>,
-        info_messages: Mutex<Vec<String>>,
-    }
-
-    impl InfoSender for &TestResponder {
-        async fn send_formatted_info<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
-            &mut self,
-            cb: F,
-        ) -> fastboot::Result<()> {
-            let mut msg: String = "".into();
-            cb(&mut msg)?;
-            self.info_messages.try_lock().unwrap().push(msg);
-            Ok(())
-        }
-    }
-
-    impl OkaySender for &TestResponder {
-        async fn send_formatted_okay<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
-            self,
-            _: F,
-        ) -> fastboot::Result<()> {
-            *self.okay_sent.try_lock().unwrap() = true;
-            Ok(())
-        }
-    }
-
-    impl FailSender for &TestResponder {
-        async fn send_formatted_fail<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
-            self,
-            _: F,
-        ) -> fastboot::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Helper to test fastboot variable value.
-    fn check_var(
-        gbl_fb: &mut impl FastbootImplementation<Error = GblFastbootError>,
-        var: &str,
-        args: &str,
-        expected: &str,
-    ) {
-        let resp: TestResponder = Default::default();
-        let args_c = if args.is_empty() {
-            Vec::new()
-        } else {
-            args.split(':').map(|v| CString::new(v).unwrap()).collect::<Vec<_>>()
-        };
-        let args_c = args_c.iter().map(|v| v.as_c_str());
-        let var_c = CString::new(var).unwrap();
-        let mut out = vec![0u8; MAX_RESPONSE_SIZE];
-        let val =
-            block_on(gbl_fb.get_var_as_str(var_c.as_c_str(), args_c, &resp, &mut out[..])).unwrap();
-        assert_eq!(val, expected, "var {}:{} = {} != {}", var, args, val, expected,);
-    }
-
-    /// Helper to test fastboot variable failure.
-    fn check_var_failure(
-        gbl_fb: &mut impl FastbootImplementation<Error = GblFastbootError>,
-        var: &str,
-        args: &str,
-    ) {
-        let resp: TestResponder = Default::default();
-        let args_c = if args.is_empty() {
-            Vec::new()
-        } else {
-            args.split(':').map(|v| CString::new(v).unwrap()).collect::<Vec<_>>()
-        };
-        let args_c = args_c.iter().map(|v| v.as_c_str());
-        let var_c = CString::new(var).unwrap();
-        let mut out = vec![0u8; MAX_RESPONSE_SIZE];
-        assert!(
-            block_on(gbl_fb.get_var_as_str(var_c.as_c_str(), args_c, &resp, &mut out[..])).is_err()
-        );
-    }
-
-    /// A helper to set the download content.
-    fn set_download(
-        gbl_fb: &mut impl FastbootImplementation<Error = GblFastbootError>,
-        data: &[u8],
-    ) {
-        block_on(gbl_fb.set_download(data)).unwrap()
-    }
+    use std::{cell::RefCell, collections::HashMap, ffi::CString};
 
     impl<'a> PinFutContainer<'a> for Vec<(Pin<Box<dyn Future<Output = ()> + 'a>>, FutContext)> {
         fn add_with<F: Future<Output = ()> + 'a>(&mut self, f: impl FnOnce() -> F) {
@@ -3900,22 +3809,6 @@ pub(crate) mod test {
         block_on(gbl_fb.get_var_all(&mut logger)).unwrap();
         assert!(logger.0.iter().any(|v| v == "erase-block-size: 0x80000"));
         assert!(!logger.0.iter().any(|v| v.starts_with("logical-block-size")));
-    }
-
-    /// `TestVarSender` implements `TestVarSender`. It stores outputs in a vector of string.
-    struct TestVarSender(Vec<String>);
-
-    impl VarInfoSender for &mut TestVarSender {
-        async fn send_var_info(
-            &mut self,
-            name: &str,
-            args: impl IntoIterator<Item = &'_ str>,
-            val: &str,
-        ) -> fastboot::Result<()> {
-            let args = [vec![name], args.into_iter().collect::<Vec<_>>()].concat();
-            self.0.push(format!("{}: {}", args.join(":"), val));
-            Ok(())
-        }
     }
 
     /// Returns the expected value of the `version-gbl` variable.
@@ -4608,21 +4501,6 @@ pub(crate) mod test {
         assert!(block_on(gbl_fb.erase("boot_a//0x1FFF/2", &resp)).is_err());
     }
 
-    /// A helper for fetching partition from a `GblFastboot`
-    fn fetch<EOff: core::fmt::Debug, ESz: core::fmt::Debug>(
-        fb: &mut impl FastbootImplementation<Error = GblFastbootError>,
-        part: String,
-        off: impl TryInto<u64, Error = EOff>,
-        size: impl TryInto<u32, Error = ESz>,
-    ) -> CommandResult<Vec<u8>> {
-        let off = off.try_into().unwrap();
-        let size = size.try_into().unwrap();
-        let mut upload_out = vec![0u8; usize::try_from(size).unwrap()];
-        let test_uploader = TestUploadBuilder(&mut upload_out[..]);
-        block_on(fb.fetch(part.as_str(), off, size, test_uploader))?;
-        Ok(upload_out)
-    }
-
     #[test]
     fn test_fetch_invalid_partition_arg() {
         let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
@@ -4638,21 +4516,21 @@ pub(crate) mod test {
             GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
 
         // Missing mandatory block device ID for raw block partition.
-        assert!(fetch(&mut gbl_fb, "//0/0".into(), 0, 0).is_err());
+        assert!(fetch(&mut gbl_fb, "//0/0", 0, 0).is_err());
 
         // GPT partition does not exist.
-        assert!(fetch(&mut gbl_fb, "non///".into(), 0, 0).is_err());
+        assert!(fetch(&mut gbl_fb, "non///", 0, 0).is_err());
 
         // GPT Partition is not unique.
-        assert!(fetch(&mut gbl_fb, "vendor_boot_a///".into(), 0, 0).is_err());
+        assert!(fetch(&mut gbl_fb, "vendor_boot_a///", 0, 0).is_err());
 
         // Offset overflows.
-        assert!(fetch(&mut gbl_fb, "boot_a//0x2001/".into(), 0, 1).is_err());
-        assert!(fetch(&mut gbl_fb, "boot_a".into(), 0x2000, 1).is_err());
+        assert!(fetch(&mut gbl_fb, "boot_a//0x2001/", 0, 1).is_err());
+        assert!(fetch(&mut gbl_fb, "boot_a", 0x2000, 1).is_err());
 
         // Size overflows.
-        assert!(fetch(&mut gbl_fb, "boot_a///0x2001".into(), 0, 0).is_err());
-        assert!(fetch(&mut gbl_fb, "boot_a".into(), 0, 0x2001).is_err());
+        assert!(fetch(&mut gbl_fb, "boot_a///0x2001", 0, 0).is_err());
+        assert!(fetch(&mut gbl_fb, "boot_a", 0, 0x2001).is_err());
     }
 
     /// A helper for testing raw block upload. It verifies that data read from block device
@@ -4668,7 +4546,7 @@ pub(crate) mod test {
 
         // The result should be the exact same when we pass offset/size as separate args rather than
         // embedding them in the target string.
-        assert_eq!(result, fetch(fb, part_and_block_id.to_string(), off, size));
+        assert_eq!(result, fetch(fb, part_and_block_id, off, size));
 
         // For convenience the caller passes in the whole disk; verify that the fetched bytes match
         // the indicated section.
@@ -4801,14 +4679,14 @@ pub(crate) mod test {
         flash_part(fb, part, expected);
         assert!(actual_parts
             .iter()
-            .all(|v| fetch(fb, (*v).into(), 0, expected.len()).unwrap() == *expected));
+            .all(|v| fetch(fb, *v, 0, expected.len()).unwrap() == *expected));
 
         // Also flashes bit-wise reversed version in case the initial content is the same.
         let expected = &flipped_bits(expected);
         flash_part(fb, part, expected);
         assert!(actual_parts
             .iter()
-            .all(|v| fetch(fb, (*v).into(), 0, expected.len()).unwrap() == *expected));
+            .all(|v| fetch(fb, *v, 0, expected.len()).unwrap() == *expected));
     }
 
     /// A helper for testing single partition flashing.
@@ -4901,17 +4779,17 @@ pub(crate) mod test {
         #[cfg(feature = "gbl_dev")]
         block_on(gbl_fb.flash("/0", &resp)).unwrap();
         #[cfg(feature = "gbl_dev")]
-        assert_eq!(fetch(&mut gbl_fb, "/0".into(), 0, raw.len()).unwrap(), raw);
+        assert_eq!(fetch(&mut gbl_fb, "/0", 0, raw.len()).unwrap(), raw);
 
         // Maps to both slots
         set_download(&mut gbl_fb, &download[..]);
         block_on(gbl_fb.flash("raw_0_ab", &resp)).unwrap();
-        assert_eq!(fetch(&mut gbl_fb, "raw_0_a".into(), 0, raw.len()).unwrap(), raw);
-        assert_eq!(fetch(&mut gbl_fb, "raw_0_b".into(), 0, raw.len()).unwrap(), raw);
+        assert_eq!(fetch(&mut gbl_fb, "raw_0_a", 0, raw.len()).unwrap(), raw);
+        assert_eq!(fetch(&mut gbl_fb, "raw_0_b", 0, raw.len()).unwrap(), raw);
         // Maps to current slot.
         set_download(&mut gbl_fb, &download[..]);
         block_on(gbl_fb.flash("raw_1", &resp)).unwrap();
-        assert_eq!(fetch(&mut gbl_fb, "raw_1_b".into(), 0, raw.len()).unwrap(), raw);
+        assert_eq!(fetch(&mut gbl_fb, "raw_1_b", 0, raw.len()).unwrap(), raw);
     }
 
     #[test]
@@ -5012,11 +4890,11 @@ pub(crate) mod test {
 
         // Make sure the disk was not actually modified.
         assert_eq!(
-            fetch(&mut gbl_fb, "critical_a".into(), 0, INITIAL_CONTENTS.len()).unwrap(),
+            fetch(&mut gbl_fb, "critical_a", 0, INITIAL_CONTENTS.len()).unwrap(),
             INITIAL_CONTENTS
         );
         assert_eq!(
-            fetch(&mut gbl_fb, "critical_b".into(), 0, INITIAL_CONTENTS.len()).unwrap(),
+            fetch(&mut gbl_fb, "critical_b", 0, INITIAL_CONTENTS.len()).unwrap(),
             INITIAL_CONTENTS
         );
 
@@ -5073,11 +4951,11 @@ pub(crate) mod test {
 
         // Make sure the disk was not actually modified.
         assert_eq!(
-            fetch(&mut gbl_fb, "critical".into(), 0, INITIAL_CONTENTS.len()).unwrap(),
+            fetch(&mut gbl_fb, "critical", 0, INITIAL_CONTENTS.len()).unwrap(),
             INITIAL_CONTENTS
         );
         assert_eq!(
-            fetch(&mut gbl_fb, "protect_f".into(), 0, INITIAL_CONTENTS.len()).unwrap(),
+            fetch(&mut gbl_fb, "protect_f", 0, INITIAL_CONTENTS.len()).unwrap(),
             INITIAL_CONTENTS
         );
 
@@ -5286,11 +5164,8 @@ pub(crate) mod test {
         }
 
         // Verifies flashed image.
-        assert_eq!(
-            fetch(&mut gbl_fb, "boot_a".into(), 0, expect_boot_a.len()).unwrap(),
-            expect_boot_a
-        );
-        assert_eq!(fetch(&mut gbl_fb, "sparse".into(), 0, sparse_raw.len()).unwrap(), sparse_raw);
+        assert_eq!(fetch(&mut gbl_fb, "boot_a", 0, expect_boot_a.len()).unwrap(), expect_boot_a);
+        assert_eq!(fetch(&mut gbl_fb, "sparse", 0, sparse_raw.len()).unwrap(), sparse_raw);
     }
 
     #[test]
@@ -5565,7 +5440,7 @@ pub(crate) mod test {
         let resp: TestResponder = Default::default();
 
         // 1. FDR does not trigger on FDR partition fetch.
-        let _ = fetch(&mut gbl_fb, "userdata".into(), 0, INITIAL_CONTENTS.len()).unwrap();
+        let _ = fetch(&mut gbl_fb, "userdata", 0, INITIAL_CONTENTS.len()).unwrap();
         assert_eq!(counter.count(), 0);
 
         // 2. FDR does not trigger on non-FDR partition modification.
@@ -5834,155 +5709,16 @@ pub(crate) mod test {
         assert!(poll(&mut continue_fut).is_some());
     }
 
-    /// Generates a length prefixed byte sequence.
-    fn length_prefixed(data: &[u8]) -> Vec<u8> {
-        [&data.len().to_be_bytes()[..], data].concat()
-    }
-
-    /// Used for a test implementation of [GblGenericTransport] and [GblTcpStream].
-    #[derive(Default)]
-    struct TestListener<'a> {
-        transport_in_queue: VecDeque<Result<VecDeque<u8>, Error>>,
-        transport_out_queue: VecDeque<Vec<u8>>,
-        // Optional closure for injecting send errors.
-        transport_out_err: Option<&'a mut dyn FnMut(&[u8]) -> Result<(), Error>>,
-
-        tcp_in_queue: VecDeque<u8>,
-        tcp_out_queue: VecDeque<u8>,
-    }
-
-    /// A shared [TestListener].
-    #[derive(Default)]
-    pub(crate) struct SharedTestListener<'a>(Mutex<TestListener<'a>>);
-
-    impl<'a> SharedTestListener<'a> {
-        /// Locks the listener
-        fn lock(&self) -> MutexGuard<'_, TestListener<'a>> {
-            self.0.try_lock().unwrap()
-        }
-
-        /// Adds packet to Transport input
-        pub(crate) fn add_transport_input(&self, packet: &[u8]) {
-            self.lock().transport_in_queue.push_back(Ok(packet.to_vec().into()));
-        }
-
-        /// Adds packet to Transport input
-        pub(crate) fn add_transport_err(&self, err: Error) {
-            self.lock().transport_in_queue.push_back(Err(err));
-        }
-
-        /// Adds bytes to input stream.
-        pub(crate) fn add_tcp_input(&self, data: &[u8]) {
-            self.lock().tcp_in_queue.append(&mut data.to_vec().into());
-        }
-
-        /// Adds a length pre-fixed bytes stream.
-        pub(crate) fn add_tcp_length_prefixed_input(&self, data: &[u8]) {
-            self.add_tcp_input(&length_prefixed(data));
-        }
-
-        /// Gets a copy of `Self::transport_out_queue`.
-        pub(crate) fn transport_out_queue(&self) -> VecDeque<Vec<u8>> {
-            self.lock().transport_out_queue.clone()
-        }
-
-        /// Gets a copy of `Self::tcp_out_queue`.
-        pub(crate) fn tcp_out_queue(&self) -> VecDeque<u8> {
-            self.lock().tcp_out_queue.clone()
-        }
-
-        /// A helper for decoding Transport output packets as a string
-        pub(crate) fn dump_transport_out_queue(&self) -> String {
-            let mut res = String::from("");
-            for (i, v) in self.lock().transport_out_queue.iter().enumerate() {
-                let v = match v.len() <= MAX_RESPONSE_SIZE {
-                    true => {
-                        format!("b{:?}", String::from_utf8(v.clone()).unwrap_or(format!("{:?}", v)))
-                    }
-                    _ => format!("(packet #{i}, {} bytes)", v.len()),
-                };
-                res += format!("{v},\n").as_str();
-            }
-            res
-        }
-
-        /// A helper for decoding TCP output data as a string
-        pub(crate) fn dump_tcp_out_queue(&self) -> String {
-            let mut data = self.lock();
-            let mut v;
-            let (_, mut remains) = data.tcp_out_queue.make_contiguous().split_at(4);
-            let mut res = String::from("");
-            while !remains.is_empty() {
-                // Parses length-prefixed payload.
-                let (len, rest) = remains.split_first_chunk::<{ size_of::<u64>() }>().unwrap();
-                (v, remains) = rest.split_at(u64::from_be_bytes(*len).try_into().unwrap());
-                let s = String::from_utf8(v.to_vec()).unwrap_or(format!("{:?}", v));
-                res += format!("b{:?},\n", s).as_str();
-            }
-            res
-        }
-    }
-
-    impl Transport for &SharedTestListener<'_> {
-        async fn receive(&mut self, out: &mut [u8]) -> fastboot::Result<(usize, usize)> {
-            match self.lock().transport_in_queue.pop_front() {
-                Some(Ok(mut v)) => {
-                    let (sz, rem) = v.read(out).map(|s| (s, v.len())).unwrap();
-                    if rem > 0 {
-                        self.lock().transport_in_queue.push_front(Ok(v));
-                    }
-                    Ok((sz, rem))
-                }
-                Some(Err(e)) => Err(e.into()),
-                _ => Err(fastboot::Error::Other(Some("No more data"))),
-            }
-        }
-
-        async fn send_packet(&mut self, packet: &[u8]) -> fastboot::Result<()> {
-            self.lock().transport_out_err.as_mut().map(|f| f(packet)).unwrap_or(Ok(()))?;
-            self.lock().transport_out_queue.push_back(packet.into());
-            Ok(())
-        }
-    }
-
     impl GblGenericTransport for &SharedTestListener<'_> {
         fn has_packet(&mut self) -> bool {
-            !self.lock().transport_in_queue.is_empty()
-        }
-    }
-
-    impl TcpStream for &SharedTestListener<'_> {
-        async fn read(&mut self, out: &mut [u8]) -> fastboot::Result<usize> {
-            match self.lock().tcp_in_queue.read(out).unwrap() {
-                0 => Err(fastboot::Error::Other(Some("No more data"))),
-                v => Ok(v),
-            }
-        }
-
-        async fn write_exact(&mut self, data: &[u8]) -> fastboot::Result<()> {
-            self.lock().tcp_out_queue.append(&mut data.to_vec().into());
-            Ok(())
+            self.has_transport_input()
         }
     }
 
     impl GblTcpStream for &SharedTestListener<'_> {
         fn accept_new(&mut self) -> bool {
-            !self.lock().tcp_in_queue.is_empty()
+            self.has_tcp_input()
         }
-    }
-
-    /// A helper to make an expected stream of Transport output.
-    pub(crate) fn make_expected_transport_out(data: &[&[u8]]) -> VecDeque<Vec<u8>> {
-        VecDeque::from(data.iter().map(|v| v.to_vec()).collect::<Vec<_>>())
-    }
-
-    /// A helper to make an expected stream of TCP output.
-    fn make_expected_tcp_out(data: &[&[u8]]) -> VecDeque<u8> {
-        let mut res = VecDeque::<u8>::from(b"FB01".to_vec());
-        for v in data.iter() {
-            res.append(&mut length_prefixed(v).into());
-        }
-        res
     }
 
     #[test]
@@ -9605,14 +9341,14 @@ pub(crate) mod test {
         let buffers = vec![Some(vec![0u8; KiB!(2)]); 1];
         let mut gbl_ops = FakeGblOps::new(&storage);
         gbl_ops.avb_device_status.is_unlocked = true;
-        let mut transport_out_err = |v: &[u8]| -> Result<(), Error> {
+        let mut transport_out_err = |v: &[u8]| -> Result<(), fastboot::Error> {
             // The response is from "getvar:partition-size:raw"
             if v == b"OKAY0x800" {
-                return Err(Error::Disconnected);
+                return Err(fastboot::Error::Disconnected);
             }
             // Data uploaded by '"fetch:raw:0:0x800"
             if v[0] == 0x55 {
-                return Err(Error::Disconnected);
+                return Err(fastboot::Error::Disconnected);
             }
             Ok(())
         };
@@ -9623,7 +9359,7 @@ pub(crate) mod test {
         // Download interrupted
         listener.add_transport_input(format!("download:{:#x}", KiB!(2)).as_bytes());
         listener.add_transport_input(&[0x55u8; KiB!(1)]);
-        listener.add_transport_err(Error::Disconnected);
+        listener.add_transport_err(fastboot::Error::Disconnected);
         // Previous donwload failure shouldn't affect future commands or download.
         listener.add_transport_input(format!("download:{:#x}", KiB!(2)).as_bytes());
         listener.add_transport_input(&[0x55u8; KiB!(2)]);
@@ -9839,22 +9575,22 @@ pub(crate) mod test {
         set_download(&mut gbl_fb, img);
         let cmd = "stream-flash:boot_a:0:0xb47c63c1".try_into().unwrap();
         assert!(block_on(gbl_fb.stream(cmd, &resp)).is_ok());
-        assert_eq!(fetch(&mut gbl_fb, "boot_a".into(), 0, KiB!(2)).unwrap(), img);
+        assert_eq!(fetch(&mut gbl_fb, "boot_a", 0, KiB!(2)).unwrap(), img);
 
         // Image fills download buffer, nonzero offset.
         set_download(&mut gbl_fb, img);
         let offset_cmd = "stream-flash:boot_a:0x400:0xb47c63c1".try_into().unwrap();
         assert!(block_on(gbl_fb.stream(offset_cmd, &resp)).is_ok());
-        assert_eq!(fetch(&mut gbl_fb, "boot_a".into(), 0x400, KiB!(2)).unwrap(), img);
+        assert_eq!(fetch(&mut gbl_fb, "boot_a", 0x400, KiB!(2)).unwrap(), img);
 
         // Image does not fill download buffer.
         let new_img = &[0xFFu8; KiB!(1)];
         set_download(&mut gbl_fb, new_img);
         let cmd = "stream-flash:boot_a:0:0xb83afff4".try_into().unwrap();
         assert!(block_on(gbl_fb.stream(cmd, &resp)).is_ok());
-        assert_eq!(fetch(&mut gbl_fb, "boot_a".into(), 0, new_img.len()).unwrap(), new_img);
+        assert_eq!(fetch(&mut gbl_fb, "boot_a", 0, new_img.len()).unwrap(), new_img);
         assert_eq!(
-            fetch(&mut gbl_fb, "boot_a".into(), new_img.len(), KiB!(2) - new_img.len()).unwrap(),
+            fetch(&mut gbl_fb, "boot_a", new_img.len(), KiB!(2) - new_img.len()).unwrap(),
             img[..img.len() - new_img.len()]
         );
 
@@ -9897,7 +9633,7 @@ pub(crate) mod test {
 
         assert!(block_on(gbl_fb.stream(cmd.as_str().try_into().unwrap(), &resp)).is_ok());
         assert_eq!(
-            fetch(&mut gbl_fb, "boot_b".into(), offset, fill_size).unwrap(),
+            fetch(&mut gbl_fb, "boot_b", offset, fill_size).unwrap(),
             expected_data.as_bytes()
         );
     }
@@ -11278,7 +11014,7 @@ pub(crate) mod test {
         let resp: TestResponder = Default::default();
 
         set_download(&mut gbl_fb, &[0x11u8; 512]);
-        assert_eq!(fetch(&mut gbl_fb, "boot_a".into(), 0, 512).unwrap(), [0x77u8; 512]);
+        assert_eq!(fetch(&mut gbl_fb, "boot_a", 0, 512).unwrap(), [0x77u8; 512]);
         // Pool buffer was returned on `fetch` exit, and the overwritten download was discarded.
         assert!(dl_buffers.allocate().is_some());
         assert_eq!(block_on(gbl_fb.flash("boot_b", &resp)), Err("No download".into()));
@@ -11309,7 +11045,7 @@ pub(crate) mod test {
 
         set_download(&mut gbl_fb, sparse);
         assert_eq!(block_on(gbl_fb.flash("sparse", &resp)), Ok(()));
-        assert_eq!(fetch(&mut gbl_fb, "sparse".into(), 0, sparse_raw.len()).unwrap(), sparse_raw);
+        assert_eq!(fetch(&mut gbl_fb, "sparse", 0, sparse_raw.len()).unwrap(), sparse_raw);
     }
 
     #[test]
@@ -11382,9 +11118,9 @@ pub(crate) mod test {
         }
 
         tasks.borrow_mut().run_with_state(&async_task_state);
-        assert_eq!(fetch(&mut gbl_fb, "boot_a".into(), 0, KiB!(2)).unwrap(), chunk1);
+        assert_eq!(fetch(&mut gbl_fb, "boot_a", 0, KiB!(2)).unwrap(), chunk1);
         assert_eq!(
-            fetch(&mut gbl_fb, "boot_a".into(), KiB!(2), KiB!(2)).unwrap(),
+            fetch(&mut gbl_fb, "boot_a", KiB!(2), KiB!(2)).unwrap(),
             [0xF005500Fu32; KiB!(2) / size_of::<u32>()].as_bytes()
         );
     }
@@ -11494,39 +11230,9 @@ pub(crate) mod test {
         );
     }
 
-    const TEST_SLICE_256K: Option<NonZeroU64> = NonZeroU64::new(KiB!(256) as u64);
-
-    /// Wrapper around [`SharedTestListener`] reporting a 256 KiB `MAX_SYNC_WRITE_SLICE` on both
-    /// [`Transport`] and [`TcpStream`].
-    struct SlicedTestListener<'a, 'b>(&'a SharedTestListener<'b>);
-
-    impl Transport for SlicedTestListener<'_, '_> {
-        const MAX_SYNC_WRITE_SLICE: Option<NonZeroU64> = TEST_SLICE_256K;
-
-        async fn receive(&mut self, out: &mut [u8]) -> fastboot::Result<(usize, usize)> {
-            (&*self.0).receive(out).await
-        }
-
-        async fn send_packet(&mut self, packet: &[u8]) -> fastboot::Result<()> {
-            (&*self.0).send_packet(packet).await
-        }
-    }
-
     impl GblGenericTransport for SlicedTestListener<'_, '_> {
         fn has_packet(&mut self) -> bool {
             (&*self.0).has_packet()
-        }
-    }
-
-    impl TcpStream for SlicedTestListener<'_, '_> {
-        const MAX_SYNC_WRITE_SLICE: Option<NonZeroU64> = TEST_SLICE_256K;
-
-        async fn read(&mut self, out: &mut [u8]) -> fastboot::Result<usize> {
-            (&*self.0).read(out).await
-        }
-
-        async fn write_exact(&mut self, data: &[u8]) -> fastboot::Result<()> {
-            (&*self.0).write_exact(data).await
         }
     }
 

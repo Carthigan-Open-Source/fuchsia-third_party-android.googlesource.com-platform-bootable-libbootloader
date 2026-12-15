@@ -112,8 +112,8 @@ rust_test(
         "@gbl//libavb:sysdeps",
         "@gbl//libboringssl:sysdeps",
         "@gbl//libc:libc_deps_posix",
+        "@gbl//libfastboot:test_utils",
         "@gbl//libgblutils:libtestutils",
-        "@spin",
     ],
 )
 
