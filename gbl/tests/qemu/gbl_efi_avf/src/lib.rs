@@ -20,7 +20,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use efi_types::{
-    defs::GBL_EFI_AVF_PROTOCOL_REVISION,
+    defs::{GblEfiAvfDiceScheme, GBL_EFI_AVF_DICE_SCHEME_V1, GBL_EFI_AVF_PROTOCOL_REVISION},
     protocol::gbl_efi_avf::GblEfiAvf,
     status::{EfiError, EfiResult},
 };
@@ -140,5 +140,9 @@ impl GblEfiAvf for GblEfiAvfImpl {
 
     fn read_secretkeeper_public_key(&self, _buffer: &mut [u8]) -> EfiResult<usize> {
         Err(EfiError::Unsupported)
+    }
+
+    fn get_dice_scheme(&self) -> EfiResult<GblEfiAvfDiceScheme> {
+        Ok(GBL_EFI_AVF_DICE_SCHEME_V1)
     }
 }

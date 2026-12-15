@@ -40,6 +40,13 @@ use pvmfwconfig::{PvmfwConfEntry, PvmfwConfHeader, NUM_PVMFW_CONFIG_ENTRIES};
 use safemath::SafeNum;
 use zerocopy::FromBytes;
 
+/// AVF DICE derivation scheme. Must never change for a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvfDiceScheme {
+    /// Single `pvmfw` layer covering all vbmeta public keys.
+    V1,
+}
+
 /// Sets property `name` of node `node_path` to `digest` rendered as a NUL-terminated lowercase hex
 /// string.
 fn set_hex_cstr_property<T>(
@@ -1116,5 +1123,64 @@ pub(crate) mod test {
             assert_eq!(mode, exp_mode);
             assert_eq!(rollback_idx, Some(1));
         }
+    }
+
+    /// Derives GBL's DICE layers on top of `DUMMY_VENDOR_HANDOVER` and returns the handover.
+    fn derive_test_dice_handover(
+        unlocked: bool,
+        is_recovery: bool,
+        color: BootStateColor,
+    ) -> Vec<u8> {
+        let storage = FakeGblOpsStorage::default();
+        let mut ops = FakeGblOps::new(&storage);
+        ops.avf_is_supported = true;
+        ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
+        let verify_data = TestVerifyData::new(None::<&[u8]>, Some(3));
+        let boot_info = BootInfo::new(unlocked, is_recovery, color, &verify_data);
+        let mut out = [0u8; 4096];
+        let mut scratch = [0xAAu8; 4096];
+        let (size, padded_size, _) =
+            pvmfw_build_dice_handover(&mut ops, &mut out, &boot_info, &mut scratch).unwrap();
+        assert!(scratch.iter().all(|&b| b == 0), "scratch buffer must be zeroized");
+        assert_eq!(padded_size % PvmfwConfEntry::ALIGNMENT, 0);
+        out[..size].to_vec()
+    }
+
+    /// Returns the lowercase hex SHA-256 digest of `data`.
+    fn sha256_hex(data: &[u8]) -> String {
+        digest::<Sha256>(data).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Returns the number of entries in the DICE chain of `handover`.
+    fn dice_chain_len(handover: &[u8]) -> u8 {
+        let chain = opendice::dice::bcc_handover_parse(handover).unwrap().bcc.unwrap();
+        // A CBOR array of fewer than 24 entries encodes its length in its first byte.
+        assert_eq!(chain[0] & 0xe0, 0x80);
+        chain[0] & 0x1f
+    }
+
+    // Known-answer tests: a published scheme must never change, since every pVM secret on a
+    // device depends on it. Never update these digests; add a new scheme instead.
+
+    #[test]
+    fn test_dice_scheme_v1_known_answer() {
+        // Pinned digests of the unchanged V1 derivation.
+        let locked = derive_test_dice_handover(false, false, BootStateColor::Green);
+        assert_eq!(
+            sha256_hex(&locked),
+            "5a40ad5f5afa52ce4fcc35217f985274861f2bf266c221fea101b77d18c00eb0"
+        );
+        let unlocked = derive_test_dice_handover(true, false, BootStateColor::Orange);
+        assert_eq!(
+            sha256_hex(&unlocked),
+            "3954f368b702d4ecf8e7f482f3041907011b42eb1a729883ec955db011d61359"
+        );
+        let recovery = derive_test_dice_handover(false, true, BootStateColor::Green);
+        assert_eq!(
+            sha256_hex(&recovery),
+            "d3904e0601a9bb7b19714ceab9740e81308a599256fcd35eb508e45efe0205b3"
+        );
+        // One layer on top of the two-entry vendor DICE chain.
+        assert_eq!(dice_chain_len(&locked), 3);
     }
 }

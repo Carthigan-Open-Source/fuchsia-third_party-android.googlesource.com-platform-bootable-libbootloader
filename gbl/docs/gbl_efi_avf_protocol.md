@@ -34,7 +34,7 @@ available on such devices.
 ### Revision Number
 
 ```c
-#define GBL_EFI_AVF_PROTOCOL_REVISION GBL_PROTOCOL_REVISION(1, 0)
+#define GBL_EFI_AVF_PROTOCOL_REVISION GBL_PROTOCOL_REVISION(1, 1)
 ```
 
 See [GBL Custom Protocol Revisions][custom_protocol_revisions] for details about
@@ -47,6 +47,8 @@ typedef struct _GBL_EFI_AVF_PROTOCOL {
   UINT64                                   Revision;
   GBL_EFI_AVF_READ_VENDOR_DICE_HANDOVER    ReadVendorDiceHandover;
   GBL_EFI_AVF_READ_SECRETKEEPER_PUBLIC_KEY ReadSecretKeeperPublicKey;
+  // Revision 1.1+.
+  GBL_EFI_AVF_GET_DICE_SCHEME              GetDiceScheme;
 } GBL_EFI_AVF_PROTOCOL;
 ```
 
@@ -69,6 +71,12 @@ wrapped by GBL with pvmfw layer. See
 Retrieves the Secret Keeper public key to be used in the VM reference DT built
 by the GBL. See [`ReadSecretKeeperPublicKey()`][read_secret_keeper_public_key]
 for more information.
+
+#### GetDiceScheme
+
+Reports the DICE derivation scheme GBL uses when extending the vendor DICE
+handover. Added in revision 1.1. See [`GetDiceScheme()`][get_dice_scheme] for
+more information.
 
 ## GBL_EFI_AVF_PROTOCOL.ReadVendorDiceHandover()
 
@@ -225,7 +233,68 @@ method is used by GBL to obtain the Secret Keeper public key from the FW.
 | `EFI_BUFFER_TOO_SMALL` | The buffer is too small; `PublicKeySize` has been updated with the required size. |
 | Other                  | Error loading Secret Keeper public key; GBL will refuse to boot                   |
 
+## GBL_EFI_AVF_PROTOCOL.GetDiceScheme()
+
+### Summary
+
+Reports the DICE derivation scheme GBL uses when extending the vendor DICE
+handover. Added in revision 1.1.
+
+### Prototype
+
+```c
+typedef
+EFI_STATUS
+(EFIAPI *GBL_EFI_AVF_GET_DICE_SCHEME)(
+  IN GBL_EFI_AVF_PROTOCOL     *Self,
+  OUT GBL_EFI_AVF_DICE_SCHEME *Scheme
+  );
+```
+
+### Related Definitions
+
+```c
+enum {
+  GBL_EFI_AVF_DICE_SCHEME_INVALID = 0,
+  GBL_EFI_AVF_DICE_SCHEME_V1 = 1,
+};
+typedef UINT32 GBL_EFI_AVF_DICE_SCHEME;
+```
+
+- `GBL_EFI_AVF_DICE_SCHEME_INVALID`: Invalid scheme value; never valid. GBL
+  initializes `*Scheme` with this value before calling `GetDiceScheme()` so
+  firmware that returns `EFI_SUCCESS` without writing `*Scheme` is caught.
+- `GBL_EFI_AVF_DICE_SCHEME_V1`: Initial main-line scheme, implied by protocol
+  revision 1.0. Derives one `pvmfw` layer on top of the vendor handover:
+  - Code hash: SHA-512 vbmeta digest.
+  - Authority hash: SHA-512 over the public keys of all vbmeta images (all
+    zeros when unlocked and none is available).
+  - Mode: Normal, Maintenance in recovery, Debug when unlocked.
+  - Config descriptor: `component_name` `"pvmfw"`, `resettable`,
+    `security_version` equal to the vbmeta rollback index, and RKP VM marker.
+  - Hidden input: all zeros.
+
+### Parameters
+
+- `Self`: A pointer to the `GBL_EFI_AVF_PROTOCOL` instance.
+- `Scheme`: Output pointer updated with the device's `GBL_EFI_AVF_DICE_SCHEME`.
+
+### Description
+
+A device's DICE derivation scheme must never change, because pVM secrets depend
+on it. If `GetDiceScheme()` fails or reports an unsupported scheme, GBL refuses
+to boot.
+
+### Status Codes Returned
+
+| Return Code             | Semantics                                                    |
+| :---------------------- | :----------------------------------------------------------- |
+| `EFI_SUCCESS`           | `Scheme` was updated with a valid `GBL_EFI_AVF_DICE_SCHEME`. |
+| `EFI_INVALID_PARAMETER` | `Self` or `Scheme` is `NULL`.                                |
+| Other                   | Error reading the scheme; GBL refuses to boot.               |
+
 [read_vendor_dice_handover]: #gbl_efi_avf_protocol_readvendordicehandover
+[get_dice_scheme]: #gbl_efi_avf_protocol_getdicescheme
 [read_secret_keeper_public_key]: #gbl_efi_avf_protocol_readsecretkeeperpublickey
 [custom_protocol_revisions]: efi_integration.md#gbl-custom-protocol-revisions
 [dice_handover]:

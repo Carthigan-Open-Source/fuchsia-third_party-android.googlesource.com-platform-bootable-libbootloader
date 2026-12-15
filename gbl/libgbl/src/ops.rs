@@ -15,6 +15,7 @@
 //! GblOps trait that defines GBL callbacks.
 
 use crate::{
+    android_boot::AvfDiceScheme,
     constants::FASTBOOT_PARTITION_TYPE_LEN,
     gbl_avb::{
         state::{KeyValidationStatus, VerificationStatus},
@@ -421,6 +422,9 @@ pub trait GblOps<'a> {
         &mut self,
         buffer: &'c mut [u8],
     ) -> Result<Option<&'c [u8]>, Error>;
+
+    /// Returns the AVF DICE derivation scheme reported by firmware.
+    fn avf_get_dice_scheme(&mut self) -> Result<AvfDiceScheme, Error>;
 
     /// Memory of the buffers returned by `get_partition_buffer()`.
     type ReservedMemory: DerefMut<Target = [u8]> + 'a;
@@ -1108,6 +1112,10 @@ impl<'r, 'a: 'r, T: GblOps<'a>> GblOps<'a> for RambootOps<'r, T> {
         buffer: &'c mut [u8],
     ) -> Result<Option<&'c [u8]>, Error> {
         self.ops.avf_read_secretkeeper_public_key(buffer)
+    }
+
+    fn avf_get_dice_scheme(&mut self) -> Result<AvfDiceScheme, Error> {
+        self.ops.avf_get_dice_scheme()
     }
 
     fn get_slot_count_raw(&mut self) -> Result<u8, Error> {
@@ -1919,6 +1927,13 @@ pub(crate) mod test {
             Ok(Some(out))
         }
 
+        fn avf_get_dice_scheme(&mut self) -> Result<AvfDiceScheme, Error> {
+            if !self.avf_is_supported {
+                return Err(Error::Unsupported);
+            }
+            Ok(AvfDiceScheme::V1)
+        }
+
         type ReservedMemory = RefMut<'p, [u8]>;
 
         fn get_partition_buffer(
@@ -2458,6 +2473,10 @@ pub(crate) mod test {
             &mut self,
             _: &'c mut [u8],
         ) -> Result<Option<&'c [u8]>, Error> {
+            Err(Error::Unsupported)
+        }
+
+        fn avf_get_dice_scheme(&mut self) -> Result<AvfDiceScheme, Error> {
             Err(Error::Unsupported)
         }
 

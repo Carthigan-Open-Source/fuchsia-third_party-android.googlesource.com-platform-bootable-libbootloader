@@ -32,10 +32,13 @@
 #include <uefi/types.h>
 
 static const uint64_t GBL_EFI_AVF_PROTOCOL_REVISION =
-    GBL_PROTOCOL_REVISION(1, 0);
+    GBL_PROTOCOL_REVISION(1, 1);
 
 EFI_GUID(GBL_EFI_AVF_PROTOCOL_GUID, 0xe7f1c4a6, 0x0a52, 0x4f61, 0xbd, 0x98,
          0x9e, 0x60, 0xb5, 0x59, 0x45, 0x2a);
+
+EFI_ENUM(GblEfiAvfDiceScheme, uint32_t, GBL_EFI_AVF_DICE_SCHEME_INVALID = 0,
+         GBL_EFI_AVF_DICE_SCHEME_V1 = 1);
 
 typedef struct GblEfiAvfProtocol {
   uint64_t revision;
@@ -48,6 +51,10 @@ typedef struct GblEfiAvfProtocol {
       struct GblEfiAvfProtocol* self,
       /* in-out */ size_t* public_key_size,
       /* out */ uint8_t* public_key);
+
+  // Added in revision 1.1.
+  EfiStatus (*get_dice_scheme)(struct GblEfiAvfProtocol* self,
+                               /* out */ GblEfiAvfDiceScheme* scheme);
 
 } GblEfiAvfProtocol;
 

@@ -36,8 +36,8 @@ use efi_types::{
     EfiInputKey, EfiMacAddress, EfiSimpleNetworkMode, EfiTimestampProperties,
     GblEfiAvbConfirmationResult, GblEfiAvbConfirmationType, GblEfiAvbDeviceStatus,
     GblEfiAvbKeyValidationStatus, GblEfiAvbLockState, GblEfiAvbLockType,
-    GblEfiAvbVerificationResult, GblEfiFastbootCommandExecResult, GblEfiFastbootMessageType,
-    GblEfiVerifiedDeviceTree,
+    GblEfiAvbVerificationResult, GblEfiAvfDiceScheme, GblEfiFastbootCommandExecResult,
+    GblEfiFastbootMessageType, GblEfiVerifiedDeviceTree,
 };
 use liberror::{Error, Result};
 use libgbl::gbl_avb::SpecializedPartition;
@@ -657,6 +657,9 @@ pub mod gbl_efi_avf {
 
             /// Wraps `GBL_EFI_AVF_PROTOCOL.read_secretkeeper_public_key()`.
             pub fn read_secretkeeper_public_key(&self, key_buffer: &mut [u8]) -> Result<usize>;
+
+            /// Wraps `GBL_EFI_AVF_PROTOCOL.GetDiceScheme()`.
+            pub fn get_dice_scheme(&self) -> Result<Option<GblEfiAvfDiceScheme>>;
         }
     }
 
