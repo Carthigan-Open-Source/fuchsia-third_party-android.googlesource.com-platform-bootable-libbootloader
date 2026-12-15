@@ -417,7 +417,10 @@ fn finalize_dt<'b>(ops: &mut impl GblOps<'b>, fdt: &mut [u8], ramdisk: &[u8]) ->
     // then the firmware must ensure the bootargs end with '\0'.
     let final_command_line =
         CStr::from_bytes_until_nul(chosen.get_property(PROP_BOOTARGS)?).map_err(Error::from)?;
-    gbl_println!(ops, "final cmdline: {:?}", final_command_line);
+    match final_command_line.to_str() {
+        Ok(s) => gbl_println!(ops, "final cmdline: \"{s}\""),
+        Err(_) => gbl_println!(ops, "final cmdline: {final_command_line:?}"),
+    }
 
     Ok(fdt.size()?)
 }
@@ -3877,5 +3880,22 @@ androidboot.gbl.fw.api_level=202604
             )
             .as_bytes(),
         );
+    }
+
+    #[test]
+    fn test_finalize_dt_cmdline_log() {
+        let mut buffer = AlignedBuffer::new(4 * 1024, FDT_ALIGNMENT);
+        for (bootargs, expected) in [
+            (b"foo=1\t\tbar=\"baz\"\0".as_slice(), "final cmdline: \"foo=1\t\tbar=\"baz\"\"\n"),
+            (b"foo=\xffbar\0".as_slice(), "final cmdline: \"foo=\\xffbar\"\n"),
+        ] {
+            let mut ops = FakeGblOps::new(&[]);
+            Fdt::new_empty(&mut buffer[..])
+                .unwrap()
+                .set_property(NODE_CHOSEN, PROP_BOOTARGS, bootargs)
+                .unwrap();
+            finalize_dt(&mut ops, &mut buffer[..], &[0u8; 16]).unwrap();
+            assert!(ops.console_logs.ends_with(expected), "logs: {}", ops.console_logs);
+        }
     }
 }
