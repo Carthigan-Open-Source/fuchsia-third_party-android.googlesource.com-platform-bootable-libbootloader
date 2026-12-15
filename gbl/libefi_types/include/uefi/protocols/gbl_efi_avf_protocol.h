@@ -38,7 +38,9 @@ EFI_GUID(GBL_EFI_AVF_PROTOCOL_GUID, 0xe7f1c4a6, 0x0a52, 0x4f61, 0xbd, 0x98,
          0x9e, 0x60, 0xb5, 0x59, 0x45, 0x2a);
 
 EFI_ENUM(GblEfiAvfDiceScheme, uint32_t, GBL_EFI_AVF_DICE_SCHEME_INVALID = 0,
-         GBL_EFI_AVF_DICE_SCHEME_V1 = 1);
+         GBL_EFI_AVF_DICE_SCHEME_V1 = 1,
+         GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA = 0x10001,
+         GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE = 0x10002);
 
 typedef struct GblEfiAvfProtocol {
   uint64_t revision;

@@ -269,6 +269,8 @@ pub struct LoadedImages<'a> {
     pub kernel: &'a [u8],
     /// ramdisks to be concatenated (vendor_boot+vendor_kernel_boot+init_boot/boot)
     pub ramdisks: arrayvec::ArrayVec<&'a [u8], RAMDISK_MAX_ENTRIES>,
+    /// The `os_version` field of the boot image header.
+    pub boot_os_version: u32,
 }
 
 /// Helper for getting a successfully verified partition from `SlotVerifyData`
@@ -327,6 +329,17 @@ fn log_and_parse_bootimg<'a, 'b>(
     Ok(bootimg)
 }
 
+/// Returns the `os_version` field of a boot image header.
+fn boot_os_version(bootimg: &BootImage<&[u8]>) -> u32 {
+    match bootimg {
+        BootImage::V0(v) => v.os_version,
+        BootImage::V1(v) => v._base.os_version,
+        BootImage::V2(v) => v._base._base.os_version,
+        BootImage::V3(v) => v.os_version,
+        BootImage::V4(v) => v._base.os_version,
+    }
+}
+
 /// Loads android images from avb verified partitions.
 ///
 /// # Args
@@ -361,7 +374,9 @@ pub(super) fn android_load_verified<'a, 'b>(
     }
     let boot =
         get_verified_partition(ops, LoadPartition::Boot, slot, unlocked, false, verify_data)?;
-    match log_and_parse_bootimg(ops, boot)? {
+    let bootimg = log_and_parse_bootimg(ops, boot)?;
+    images.boot_os_version = boot_os_version(&bootimg);
+    match bootimg {
         BootImage::V3(_) | BootImage::V4(_) => load_v3_and_v4_verified(
             ops,
             boot,

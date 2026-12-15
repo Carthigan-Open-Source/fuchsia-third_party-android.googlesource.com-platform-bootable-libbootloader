@@ -46,8 +46,9 @@ use efi_types::{
     EfiGuid, GblEfiAvbDeviceStatus, GblEfiAvbKeyValidationStatus, GblEfiAvbLoadedPartition,
     GblEfiAvbProperty, GblEfiAvbVerificationResult, GblEfiDeviceTreeMetadata,
     GblEfiFastbootMessageType, GblEfiVerifiedDeviceTree, EFI_RESET_TYPE_COLD, EFI_STATUS_SUCCESS,
-    GBL_EFI_AVF_DICE_SCHEME_V1, GBL_EFI_BOOT_BUFFER_TYPE_PVMFW_DATA,
-    GBL_EFI_FASTBOOT_COMMAND_EXEC_RESULT_CUSTOM_IMPL,
+    GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA,
+    GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE, GBL_EFI_AVF_DICE_SCHEME_V1,
+    GBL_EFI_BOOT_BUFFER_TYPE_PVMFW_DATA, GBL_EFI_FASTBOOT_COMMAND_EXEC_RESULT_CUSTOM_IMPL,
     GBL_EFI_FASTBOOT_COMMAND_EXEC_RESULT_DEFAULT_IMPL,
     GBL_EFI_FASTBOOT_COMMAND_EXEC_RESULT_PROHIBITED, GBL_EFI_FASTBOOT_MESSAGE_TYPE_FAIL,
     GBL_EFI_FASTBOOT_MESSAGE_TYPE_INFO, GBL_EFI_FASTBOOT_MESSAGE_TYPE_OKAY,
@@ -840,6 +841,12 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
     fn avf_get_dice_scheme(&mut self) -> Result<AvfDiceScheme> {
         match self.open_avf_protocol()?.get_dice_scheme()? {
             None | Some(GBL_EFI_AVF_DICE_SCHEME_V1) => Ok(AvfDiceScheme::V1),
+            Some(GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA) => {
+                Ok(AvfDiceScheme::CompatSplitRootVbmeta)
+            }
+            Some(GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE) => {
+                Ok(AvfDiceScheme::CompatSplitRootVbmetaPqDice)
+            }
             Some(scheme) => {
                 efi_println!(self.efi_entry, "Unknown AVF DICE scheme {:#x}", scheme.0);
                 Err(Error::Unsupported)
@@ -2296,9 +2303,17 @@ mod test {
         for (input, expected) in [
             (None, Ok(AvfDiceScheme::V1)),
             (Some(GBL_EFI_AVF_DICE_SCHEME_V1), Ok(AvfDiceScheme::V1)),
+            (
+                Some(GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA),
+                Ok(AvfDiceScheme::CompatSplitRootVbmeta),
+            ),
+            (
+                Some(GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE),
+                Ok(AvfDiceScheme::CompatSplitRootVbmetaPqDice),
+            ),
             (Some(GBL_EFI_AVF_DICE_SCHEME_INVALID), Err(Error::Unsupported)),
             (Some(GblEfiAvfDiceScheme(2)), Err(Error::Unsupported)),
-            (Some(GblEfiAvfDiceScheme(0x10001)), Err(Error::Unsupported)),
+            (Some(GblEfiAvfDiceScheme(0x10003)), Err(Error::Unsupported)),
         ] {
             let mut mock_efi = MockEfi::new();
             mock_efi.con_out.expect_write_str().returning(|_| Ok(()));

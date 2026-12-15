@@ -257,9 +257,14 @@ EFI_STATUS
 enum {
   GBL_EFI_AVF_DICE_SCHEME_INVALID = 0,
   GBL_EFI_AVF_DICE_SCHEME_V1 = 1,
+  GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA = 0x10001,
+  GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE = 0x10002,
 };
 typedef UINT32 GBL_EFI_AVF_DICE_SCHEME;
 ```
+
+Main-line schemes (`V1`, `V2`, ...) count up from 1 and compatibility schemes
+(`COMPAT_*`) count up from `0x10001`, so the two never collide.
 
 - `GBL_EFI_AVF_DICE_SCHEME_INVALID`: Invalid scheme value; never valid. GBL
   initializes `*Scheme` with this value before calling `GetDiceScheme()` so
@@ -273,6 +278,23 @@ typedef UINT32 GBL_EFI_AVF_DICE_SCHEME;
   - Config descriptor: `component_name` `"pvmfw"`, `resettable`,
     `security_version` equal to the vbmeta rollback index, and RKP VM marker.
   - Hidden input: all zeros.
+- `GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA`: Compatibility scheme for
+  devices migrating from legacy ABL only. It binds less than V1 (no rollback
+  index, only the root vbmeta key), so new devices must use a main-line scheme.
+  Derives two layers on top of the vendor handover (with all-zero hidden
+  inputs):
+  - `AVB` layer: SHA-512 vbmeta digest as code hash; SHA-512 of the root
+    vbmeta public key as authority hash on a verified (Green/Yellow) boot, or
+    all zeros otherwise; mode Normal, Maintenance in recovery, or Debug when
+    unverified; `component_version` packed from boot header `os_version` or
+    the `system` vbmeta `os_version`/`security_patch` properties; RKP VM
+    marker.
+  - `Protected VM firmware` layer: all-zero code and authority hashes, Normal
+    mode, RKP VM marker.
+- `GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE`: Like
+  `COMPAT_SPLIT_ROOT_VBMETA`, except both layers' configuration descriptors
+  carry `security_version = 0`, matching legacy bootloaders built with
+  post-quantum DICE support.
 
 ### Parameters
 

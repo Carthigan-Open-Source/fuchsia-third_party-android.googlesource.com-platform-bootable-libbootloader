@@ -269,8 +269,8 @@ pub fn android_load_verify_fixup<'a, 'b>(
     let avf_enabled = !images.pvmfw.is_empty();
     if avf_enabled {
         let sw = ops.start_stopwatch();
-        // V1 (today's derivation) is the only supported scheme.
-        let AvfDiceScheme::V1 = ops.avf_get_dice_scheme()?;
+        let dice_scheme = ops.avf_get_dice_scheme()?;
+        gbl_println!(ops, "AVF DICE scheme: {dice_scheme:?}");
         let vmdtbo = selected.as_ref().and_then(|v| v.vmdtbo).map_or(&[][..], |v| v.dt);
         let mut pvmfw_buffer = ops.get_boot_buffer(BootBufferType::PvmfwData)?;
         let (pvmfw, pvmfw_bin_len) = pvmfw_load(
@@ -278,7 +278,14 @@ pub fn android_load_verify_fixup<'a, 'b>(
             images.pvmfw,
             &mut pvmfw_buffer,
             kernel.attributes(),
-            &BootInfo::new(unlocked, is_recovery, status.color, &verify_data),
+            &BootInfo::new(
+                unlocked,
+                is_recovery,
+                status.color,
+                &verify_data,
+                dice_scheme,
+                images.boot_os_version,
+            ),
             vmdtbo,
         )?;
         avf_fixup_host_dt(ops, &mut fdt, pvmfw, pvmfw_bin_len, &verify_data)?;

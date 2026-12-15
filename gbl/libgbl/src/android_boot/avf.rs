@@ -45,6 +45,10 @@ use zerocopy::FromBytes;
 pub enum AvfDiceScheme {
     /// Single `pvmfw` layer covering all vbmeta public keys.
     V1,
+    /// Split `AVB` (root vbmeta public key) and `Protected VM firmware` layers.
+    CompatSplitRootVbmeta,
+    /// Like [`Self::CompatSplitRootVbmeta`], with `security_version = 0` on both layers.
+    CompatSplitRootVbmetaPqDice,
 }
 
 /// Sets property `name` of node `node_path` to `digest` rendered as a NUL-terminated lowercase hex
@@ -100,6 +104,9 @@ pub(crate) trait AVFVerificationData {
 
     /// Returns vbmeta rollback index
     fn vbmeta_rollback_index(&self) -> Result<u64>;
+
+    /// Returns the value of vbmeta property `key` from the first vbmeta image that has it.
+    fn vbmeta_property(&self, key: &str) -> Option<&[u8]>;
 }
 
 impl AVFVerificationData for SlotVerifyData<'_> {
@@ -157,6 +164,10 @@ impl AVFVerificationData for SlotVerifyData<'_> {
             .copied()
             .ok_or(Error::Other(Some("missing rollback index")))
     }
+
+    fn vbmeta_property(&self, key: &str) -> Option<&[u8]> {
+        self.vbmeta_data().iter().find_map(|data| data.get_property_value(key))
+    }
 }
 
 /// A container for relevant boot parameters
@@ -165,6 +176,8 @@ pub(crate) struct BootInfo<'a, T: AVFVerificationData> {
     is_recovery: bool,
     color: BootStateColor,
     verify_data: &'a T,
+    dice_scheme: AvfDiceScheme,
+    boot_os_version: u32,
 }
 
 const DEVICE_STATE_PROP: &CStr = c"host.vbmeta.device_state";
@@ -182,8 +195,10 @@ where
         is_recovery: bool,
         color: BootStateColor,
         verify_data: &'a T,
+        dice_scheme: AvfDiceScheme,
+        boot_os_version: u32,
     ) -> Self {
-        Self { unlocked, is_recovery, color, verify_data }
+        Self { unlocked, is_recovery, color, verify_data, dice_scheme, boot_os_version }
     }
 
     fn device_state(&self) -> &[u8] {
@@ -542,9 +557,8 @@ pub fn avf_update_bootconfig<'a>(
     Ok(())
 }
 
-type Hidden = [u8; HIDDEN_SIZE];
 type Hash = [u8; HASH_SIZE];
-type DiceInputs = (Hash, Hash, Hidden, DiceMode, Option<u64>);
+type DiceInputs = (Hash, Hash, DiceMode, Option<u64>);
 
 fn prepare_dice_inputs(
     verify_data: &impl AVFVerificationData,
@@ -564,15 +578,158 @@ fn prepare_dice_inputs(
         (_, true) => DiceMode::kDiceModeDebug,
     };
     let code = verify_data.vbmeta_digest_sha512();
-    let hidden = [0u8; HIDDEN_SIZE]; // Leave hidden input empty.
     let rollback_idx = match verify_data.vbmeta_rollback_index() {
         Err(_) if unlocked => None,
         res => Some(res?),
     };
-    Ok((authority, code, hidden, mode, rollback_idx))
+    Ok((authority, code, mode, rollback_idx))
 }
 
-/// Prepare the DICE handover config entry of pvmfw
+const MAX_CONFIG_SIZE: usize = 64;
+
+/// Derives one DICE layer (with zero hidden input) on top of `handover`.
+fn derive_dice_layer(
+    handover: &[u8],
+    config: &DiceAndroidConfig,
+    code: Hash,
+    authority: Hash,
+    mode: DiceMode,
+    output: &mut [u8],
+) -> Result<usize> {
+    let mut conf_desc_buffer = [0u8; MAX_CONFIG_SIZE];
+    let conf_size = dice_android_format_config_descriptor(config, &mut conf_desc_buffer)
+        .map_err(Error::DiceError)?;
+    let config_desc = Config::Descriptor(&conf_desc_buffer[..conf_size]);
+    let input_values = InputValues::new(code, config_desc, authority, mode, [0u8; HIDDEN_SIZE]);
+    dice_android_handover_main_flow(handover, &input_values, output).map_err(Error::DiceError)
+}
+
+fn derive_v1_layers<T: AVFVerificationData>(
+    vendor_handover: &[u8],
+    boot_info: &BootInfo<T>,
+    output: &mut [u8],
+) -> Result<usize> {
+    let (authority, code, mode, rollback_idx) =
+        prepare_dice_inputs(boot_info.verify_data, boot_info.unlocked, boot_info.is_recovery)?;
+    let config = DiceAndroidConfig {
+        component_name: Some(c"pvmfw"),
+        resettable: true,
+        security_version: rollback_idx,
+        rkp_vm_marker: true,
+        ..Default::default()
+    };
+    derive_dice_layer(vendor_handover, &config, code, authority, mode, output)
+}
+
+const COMPAT_AVB_LAYER_NAME: &CStr = c"AVB";
+const COMPAT_PVMFW_LAYER_NAME: &CStr = c"Protected VM firmware";
+
+/// Derives the `AVB` and `Protected VM firmware` layers for
+/// [`AvfDiceScheme::CompatSplitRootVbmeta`] and [`AvfDiceScheme::CompatSplitRootVbmetaPqDice`].
+fn derive_compat_split_root_vbmeta_layers<T: AVFVerificationData>(
+    vendor_handover: &[u8],
+    boot_info: &BootInfo<T>,
+    security_version: Option<u64>,
+    intermediate: &mut [u8],
+    output: &mut [u8],
+) -> Result<usize> {
+    let verified = matches!(boot_info.color, BootStateColor::Green | BootStateColor::Yellow);
+    let authority = match verified {
+        true => boot_info
+            .verify_data
+            .public_key_digest::<Sha512>(Some("vbmeta"))
+            .map_err(|_| Error::Other(Some("vbmeta verify error")))?,
+        false => [0u8; HASH_SIZE],
+    };
+    let mode = match (verified, boot_info.is_recovery) {
+        (false, _) => DiceMode::kDiceModeDebug,
+        (true, false) => DiceMode::kDiceModeNormal,
+        (true, true) => DiceMode::kDiceModeMaintenance,
+    };
+    let avb_config = DiceAndroidConfig {
+        component_name: Some(COMPAT_AVB_LAYER_NAME),
+        component_version: Some(legacy_os_version(boot_info)),
+        security_version,
+        rkp_vm_marker: true,
+        ..Default::default()
+    };
+    let code = boot_info.verify_data.vbmeta_digest_sha512();
+    let avb_handover_size =
+        derive_dice_layer(vendor_handover, &avb_config, code, authority, mode, intermediate)?;
+
+    let pvmfw_config = DiceAndroidConfig {
+        component_name: Some(COMPAT_PVMFW_LAYER_NAME),
+        security_version,
+        rkp_vm_marker: true,
+        ..Default::default()
+    };
+    derive_dice_layer(
+        &intermediate[..avb_handover_size],
+        &pvmfw_config,
+        [0u8; HASH_SIZE],
+        [0u8; HASH_SIZE],
+        DiceMode::kDiceModeNormal,
+        output,
+    )
+}
+
+/// Returns the legacy packed OS version, `major[31:25] minor[24:18] patch[17:11]
+/// (YYYY - 2000)[10:4] MM[3:0]`, from the boot header, falling back to the `system` vbmeta
+/// properties.
+fn legacy_os_version<T: AVFVerificationData>(boot_info: &BootInfo<T>) -> u64 {
+    if boot_info.boot_os_version != 0 {
+        return boot_info.boot_os_version.into();
+    }
+    let data = boot_info.verify_data;
+    let version = data
+        .vbmeta_property("com.android.build.system.os_version")
+        .and_then(legacy_parse_version)
+        .unwrap_or(0);
+    let patch_level = data
+        .vbmeta_property("com.android.build.system.security_patch")
+        .and_then(legacy_parse_patch_level)
+        .unwrap_or(0);
+    // Like the legacy ABL, drop the day (bits 4..0) of the patch level.
+    (u64::from(version) << 11) | u64::from(patch_level >> 5)
+}
+
+fn until_nul(value: &[u8]) -> &[u8] {
+    value.split(|&b| b == 0).next().unwrap_or(value)
+}
+
+/// Splits `value` at `separator` into decimal numbers, `None` for a part that isn't one. The
+/// legacy ABL uses `strtoul()` instead, which only differs on malformed values.
+fn legacy_split_numbers(value: &[u8], separator: u8) -> impl Iterator<Item = Option<u64>> {
+    until_nul(value)
+        .split(move |&b| b == separator)
+        .map(|part| core::str::from_utf8(part).ok()?.parse().ok())
+}
+
+/// Parses `A[.B[.C]]` into 7 bits per number like the legacy ABL; `None` if `A` is missing or
+/// below 12. A malformed number ends parsing and keeps the ones before it.
+fn legacy_parse_version(value: &[u8]) -> Option<u32> {
+    let mut numbers = legacy_split_numbers(value, b'.').take_while(Option::is_some).flatten();
+    let major @ 12.. = numbers.next()? else {
+        return None;
+    };
+    let minor = numbers.next().unwrap_or(0);
+    let patch = numbers.next().unwrap_or(0);
+    Some((((major & 0x7f) << 14) | ((minor & 0x7f) << 7) | (patch & 0x7f)) as u32)
+}
+
+/// Parses `YYYY-MM-DD` into `(YYYY - 2000)[15:9] MM[8:5] DD[4:0]` like the legacy ABL, which
+/// rejects years before 2020.
+fn legacy_parse_patch_level(value: &[u8]) -> Option<u32> {
+    let mut numbers = legacy_split_numbers(value, b'-');
+    let (Some(Some(year @ 2020..)), Some(Some(month @ 1..=12)), Some(Some(day @ 1..=31)), None) =
+        (numbers.next(), numbers.next(), numbers.next(), numbers.next())
+    else {
+        return None;
+    };
+    Some(((((year - 2000) & 0x7f) << 9) | ((month & 0xf) << 5) | (day & 0x1f)) as u32)
+}
+
+/// Builds the pvmfw DICE handover config entry using `boot_info.dice_scheme`.
 fn pvmfw_build_dice_handover<'a, 'b, T: AVFVerificationData>(
     ops: &mut impl GblOps<'a>,
     output_buffer: &'b mut [u8],
@@ -580,10 +737,13 @@ fn pvmfw_build_dice_handover<'a, 'b, T: AVFVerificationData>(
     scratch_buffer: &mut [u8],
 ) -> Result<(usize, usize, &'b mut [u8])> {
     let mut scratch_buffer = ZeroizeGuard::new(scratch_buffer);
-    const MAX_CONFIG_SIZE: usize = 64; // Enough for our config descriptor
-    let (conf_desc_buffer, vendor_handover_buffer) = scratch_buffer
-        .split_at_mut_checked(MAX_CONFIG_SIZE)
-        .ok_or(Error::BufferTooSmall(Some(MAX_CONFIG_SIZE)))?;
+    let (intermediate_buffer, vendor_handover_buffer) = match boot_info.dice_scheme {
+        AvfDiceScheme::V1 => (&mut [][..], &mut scratch_buffer[..]),
+        AvfDiceScheme::CompatSplitRootVbmeta | AvfDiceScheme::CompatSplitRootVbmetaPqDice => {
+            let half = scratch_buffer.len() / 2;
+            scratch_buffer.split_at_mut(half)
+        }
+    };
 
     // Get vendor handover
     let vendor_handover = ops
@@ -592,27 +752,27 @@ fn pvmfw_build_dice_handover<'a, 'b, T: AVFVerificationData>(
     if vendor_handover.is_empty() {
         return Err(Error::Other(Some("empty vendor handover")));
     }
-    let (authority, code, hidden, mode, rollback_idx) =
-        prepare_dice_inputs(boot_info.verify_data, boot_info.unlocked, boot_info.is_recovery)
-            .inspect_err(|e| gbl_println!(ops, "Error preparing DICE inputs: {e}"))?;
 
-    // Create config
-    let config_values = DiceAndroidConfig {
-        component_name: Some(c"pvmfw"),
-        resettable: true,
-        security_version: rollback_idx,
-        rkp_vm_marker: true,
-        ..Default::default()
-    };
-
-    let conf_size = dice_android_format_config_descriptor(&config_values, conf_desc_buffer)
-        .map_err(Error::DiceError)?;
-    let config_desc = Config::Descriptor(&conf_desc_buffer[..conf_size]);
-
-    // Get next handover
-    let input_values = InputValues::new(code, config_desc, authority, mode, hidden);
-    let entry_size = dice_android_handover_main_flow(vendor_handover, &input_values, output_buffer)
-        .map_err(Error::DiceError)?;
+    let entry_size = match boot_info.dice_scheme {
+        AvfDiceScheme::V1 => derive_v1_layers(vendor_handover, boot_info, output_buffer),
+        AvfDiceScheme::CompatSplitRootVbmeta => derive_compat_split_root_vbmeta_layers(
+            vendor_handover,
+            boot_info,
+            None,
+            intermediate_buffer,
+            output_buffer,
+        ),
+        AvfDiceScheme::CompatSplitRootVbmetaPqDice => derive_compat_split_root_vbmeta_layers(
+            vendor_handover,
+            boot_info,
+            Some(0),
+            intermediate_buffer,
+            output_buffer,
+        ),
+    }
+    .inspect_err(|e| {
+        gbl_println!(ops, "Error deriving DICE layers ({:?}): {e}", boot_info.dice_scheme)
+    })?;
 
     let (entry_padded_size, rest) = pad_entry_split_rest(output_buffer, entry_size)?;
     Ok((entry_size, entry_padded_size, rest))
@@ -636,6 +796,7 @@ pub(crate) mod test {
         vendor_digest: Option<T>,
         rollback_index: Option<u64>,
         vbmeta_digest: VbmetaDigest,
+        properties: Vec<(&'static str, &'static [u8])>,
     }
 
     impl<T: AsRef<[u8]>> TestVerifyData<T> {
@@ -644,11 +805,17 @@ pub(crate) mod test {
                 vendor_digest,
                 rollback_index,
                 vbmeta_digest: VbmetaDigest::Sha256(digest::<Sha256>(&[10, 11, 12, 13, 14, 15])),
+                properties: Vec::new(),
             }
         }
 
         fn with_vbmeta_digest(mut self, vbmeta_digest: VbmetaDigest) -> Self {
             self.vbmeta_digest = vbmeta_digest;
+            self
+        }
+
+        fn with_property(mut self, key: &'static str, value: &'static [u8]) -> Self {
+            self.properties.push((key, value));
             self
         }
     }
@@ -687,6 +854,10 @@ pub(crate) mod test {
 
         fn vbmeta_rollback_index(&self) -> Result<u64> {
             self.rollback_index.ok_or(Error::NotFound)
+        }
+
+        fn vbmeta_property(&self, key: &str) -> Option<&[u8]> {
+            self.properties.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
         }
     }
 
@@ -750,7 +921,8 @@ pub(crate) mod test {
         ops.avb_ops.rollbacks.insert(0, Ok(1));
         ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
         let testdigest = TestVerifyData::new(Some([1, 2, 3, 4, 5]), Some(0));
-        let boot_info = BootInfo::new(false, false, BootStateColor::Green, &testdigest);
+        let boot_info =
+            BootInfo::new(false, false, BootStateColor::Green, &testdigest, AvfDiceScheme::V1, 0);
         build_pvmfw_data_region(
             &mut ops,
             out_pvmfw_buf,
@@ -855,7 +1027,8 @@ pub(crate) mod test {
         ops.avb_ops.rollbacks.insert(0, Ok(1));
         ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
         let testdigest = TestVerifyData::new(Some([1, 2, 3, 4, 5]), Some(0));
-        let boot_info = BootInfo::new(false, false, BootStateColor::Green, &testdigest);
+        let boot_info =
+            BootInfo::new(false, false, BootStateColor::Green, &testdigest, AvfDiceScheme::V1, 0);
         let mut scratch_buffer = [0u8; 256];
         let vmdtbo = [0xcd; 50];
 
@@ -897,7 +1070,8 @@ pub(crate) mod test {
         // Empty vendor handover triggers an error
         ops.avf_vendor_dice_handover = Some(&[]);
         let testdigest = TestVerifyData::new(Some([1, 2, 3, 4, 5]), Some(0));
-        let boot_info = BootInfo::new(false, false, BootStateColor::Green, &testdigest);
+        let boot_info =
+            BootInfo::new(false, false, BootStateColor::Green, &testdigest, AvfDiceScheme::V1, 0);
         let mut scratch_buffer = [0xAAu8; 256];
 
         let res = write_pvmfw_config(&mut ops, &mut buf, &mut scratch_buffer, &boot_info, &[]);
@@ -919,7 +1093,8 @@ pub(crate) mod test {
         ops.avb_ops.rollbacks.insert(0, Ok(1));
         ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
         let testdigest = TestVerifyData::new(Some([1, 2, 3, 4, 5]), Some(0));
-        let boot_info = BootInfo::new(false, false, BootStateColor::Green, &testdigest);
+        let boot_info =
+            BootInfo::new(false, false, BootStateColor::Green, &testdigest, AvfDiceScheme::V1, 0);
         // A VMDTBO that doesn't fit triggers an error after the DICE handover is written.
         let vmdtbo = vec![0xCDu8; out_pvmfw_buf.len()];
         let res = build_pvmfw_data_region(
@@ -989,7 +1164,8 @@ pub(crate) mod test {
         let test_digest = [5u8; 64];
         let verify_data =
             TestVerifyData::new(Some(&test_digest), None).with_vbmeta_digest(vbmeta_digest);
-        let boot_info = BootInfo::new(true, false, BootStateColor::Orange, &verify_data);
+        let boot_info =
+            BootInfo::new(true, false, BootStateColor::Orange, &verify_data, AvfDiceScheme::V1, 0);
         let base_path = "/";
 
         let mut refdt_buf = AlignedBuffer::new(1024, 8);
@@ -1071,7 +1247,8 @@ pub(crate) mod test {
     fn test_write_reference_dt() {
         let test_digest = [5u8; 64];
         let digest = TestVerifyData::new(Some(&test_digest), None);
-        let boot_info = BootInfo::new(false, false, BootStateColor::Green, &digest);
+        let boot_info =
+            BootInfo::new(false, false, BootStateColor::Green, &digest, AvfDiceScheme::V1, 0);
         let sk_key = FakeGblOps::GBL_TEST_AVF_SECRET_KEEPER_PUBLIC_KEY;
         let mut ops = FakeGblOps::new(&[][..]);
         ops.avf_is_supported = true;
@@ -1091,7 +1268,8 @@ pub(crate) mod test {
     #[test]
     fn test_write_empty_reference_dt() {
         let digest = TestVerifyData::default();
-        let boot_info = BootInfo::new(false, false, BootStateColor::Green, &digest);
+        let boot_info =
+            BootInfo::new(false, false, BootStateColor::Green, &digest, AvfDiceScheme::V1, 0);
         let mut ops = FakeGblOps::new(&[][..]);
         ops.avf_is_supported = false;
 
@@ -1115,18 +1293,75 @@ pub(crate) mod test {
             (true, true, DiceMode::kDiceModeDebug),
             (false, true, DiceMode::kDiceModeMaintenance),
         ] {
-            let (authority, code, hidden, mode, rollback_idx) =
+            let (authority, code, mode, rollback_idx) =
                 prepare_dice_inputs(&verify_data, unlocked, is_recovery).unwrap();
             assert_eq!(authority, digest::<Sha512>(&[5, 4, 3, 2, 1]));
-            assert_eq!(hidden, [0u8; HIDDEN_SIZE]);
             assert_eq!(code, digest::<Sha512>(&[1, 2, 3, 4, 5]));
             assert_eq!(mode, exp_mode);
             assert_eq!(rollback_idx, Some(1));
         }
     }
 
+    #[test]
+    fn test_legacy_parse_version() {
+        let version = |a: u32, b: u32, c: u32| Some((a << 14) | (b << 7) | c);
+        assert_eq!(legacy_parse_version(b"17"), version(17, 0, 0));
+        assert_eq!(legacy_parse_version(b"17\0"), version(17, 0, 0));
+        assert_eq!(legacy_parse_version(b"16.1.2"), version(16, 1, 2));
+        // A malformed number ends parsing and keeps the ones before it.
+        assert_eq!(legacy_parse_version(b"16.1.2x"), version(16, 1, 0));
+        assert_eq!(legacy_parse_version(b"16.x.2"), version(16, 0, 0));
+        // 7 bits per number.
+        assert_eq!(legacy_parse_version(b"130.200.300"), version(2, 72, 44));
+        // Missing or too old major version.
+        assert_eq!(legacy_parse_version(b"11.0.0"), None);
+        assert_eq!(legacy_parse_version(b"x"), None);
+        assert_eq!(legacy_parse_version(b""), None);
+    }
+
+    #[test]
+    fn test_legacy_parse_patch_level() {
+        let patch_level = |y: u32, m: u32, d: u32| Some(((y - 2000) << 9) | (m << 5) | d);
+        assert_eq!(legacy_parse_patch_level(b"2026-12-05"), patch_level(2026, 12, 5));
+        assert_eq!(legacy_parse_patch_level(b"2026-12-05\0"), patch_level(2026, 12, 5));
+        assert_eq!(legacy_parse_patch_level(b"2020-01-31"), patch_level(2020, 1, 31));
+        for invalid in [
+            &b"2019-12-05"[..],
+            b"2026-00-05",
+            b"2026-13-05",
+            b"2026-12-00",
+            b"2026-12-32",
+            b"2026-12-05x",
+            b"2026-12",
+            b"2026/12/05",
+            b"",
+        ] {
+            assert_eq!(legacy_parse_patch_level(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_legacy_os_version() {
+        let os_version = |verify_data: &TestVerifyData<&[u8]>, boot_os_version: u32| {
+            let scheme = AvfDiceScheme::CompatSplitRootVbmeta;
+            let color = BootStateColor::Green;
+            let boot_info =
+                BootInfo::new(false, false, color, verify_data, scheme, boot_os_version);
+            legacy_os_version(&boot_info)
+        };
+        let with_props = TestVerifyData::<&[u8]>::default()
+            .with_property("com.android.build.system.os_version", b"17")
+            .with_property("com.android.build.system.security_patch", b"2026-12-05");
+        // The boot image header takes precedence.
+        assert_eq!(os_version(&with_props, 0x2200_0194), 0x2200_0194);
+        // A.B.C in bits 31..11, (YYYY - 2000).MM in bits 10..0, the day is dropped.
+        assert_eq!(os_version(&with_props, 0), (17 << 25) | (26 << 4) | 12);
+        assert_eq!(os_version(&TestVerifyData::default(), 0), 0);
+    }
+
     /// Derives GBL's DICE layers on top of `DUMMY_VENDOR_HANDOVER` and returns the handover.
     fn derive_test_dice_handover(
+        scheme: AvfDiceScheme,
         unlocked: bool,
         is_recovery: bool,
         color: BootStateColor,
@@ -1135,8 +1370,10 @@ pub(crate) mod test {
         let mut ops = FakeGblOps::new(&storage);
         ops.avf_is_supported = true;
         ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
-        let verify_data = TestVerifyData::new(None::<&[u8]>, Some(3));
-        let boot_info = BootInfo::new(unlocked, is_recovery, color, &verify_data);
+        let verify_data = TestVerifyData::new(None::<&[u8]>, Some(3))
+            .with_property("com.android.build.system.os_version", b"17")
+            .with_property("com.android.build.system.security_patch", b"2026-12-05");
+        let boot_info = BootInfo::new(unlocked, is_recovery, color, &verify_data, scheme, 0);
         let mut out = [0u8; 4096];
         let mut scratch = [0xAAu8; 4096];
         let (size, padded_size, _) =
@@ -1165,22 +1402,73 @@ pub(crate) mod test {
     #[test]
     fn test_dice_scheme_v1_known_answer() {
         // Pinned digests of the unchanged V1 derivation.
-        let locked = derive_test_dice_handover(false, false, BootStateColor::Green);
+        let locked =
+            derive_test_dice_handover(AvfDiceScheme::V1, false, false, BootStateColor::Green);
         assert_eq!(
             sha256_hex(&locked),
             "5a40ad5f5afa52ce4fcc35217f985274861f2bf266c221fea101b77d18c00eb0"
         );
-        let unlocked = derive_test_dice_handover(true, false, BootStateColor::Orange);
+        let unlocked =
+            derive_test_dice_handover(AvfDiceScheme::V1, true, false, BootStateColor::Orange);
         assert_eq!(
             sha256_hex(&unlocked),
             "3954f368b702d4ecf8e7f482f3041907011b42eb1a729883ec955db011d61359"
         );
-        let recovery = derive_test_dice_handover(false, true, BootStateColor::Green);
+        let recovery =
+            derive_test_dice_handover(AvfDiceScheme::V1, false, true, BootStateColor::Green);
         assert_eq!(
             sha256_hex(&recovery),
             "d3904e0601a9bb7b19714ceab9740e81308a599256fcd35eb508e45efe0205b3"
         );
         // One layer on top of the two-entry vendor DICE chain.
         assert_eq!(dice_chain_len(&locked), 3);
+    }
+
+    // The compat schemes must also match the legacy ABL, which these digests of GBL's own output
+    // can't show. Both were checked on an unlocked device instead: pVM secrets created under a
+    // legacy ABL with or without post-quantum DICE support survive switching to GBL.
+
+    /// Checks `scheme`'s known answers for every boot state: green and yellow boots both measure
+    /// the root vbmeta key in normal mode, and recovery is maintenance mode only on a verified
+    /// boot.
+    fn check_compat_split_root_vbmeta_known_answers(
+        scheme: AvfDiceScheme,
+        normal: &str,
+        recovery: &str,
+        unverified: &str,
+    ) {
+        use BootStateColor::{Green, Orange, Yellow};
+        for (unlocked, is_recovery, color, expected) in [
+            (false, false, Green, normal),
+            (false, false, Yellow, normal),
+            (false, true, Green, recovery),
+            (true, false, Orange, unverified),
+            (true, true, Orange, unverified),
+        ] {
+            let handover = derive_test_dice_handover(scheme, unlocked, is_recovery, color);
+            assert_eq!(sha256_hex(&handover), expected, "{unlocked} {is_recovery} {color:?}");
+            // Two layers on top of the two-entry vendor DICE chain.
+            assert_eq!(dice_chain_len(&handover), 4);
+        }
+    }
+
+    #[test]
+    fn test_dice_scheme_compat_split_root_vbmeta_known_answer() {
+        check_compat_split_root_vbmeta_known_answers(
+            AvfDiceScheme::CompatSplitRootVbmeta,
+            "4003dac0e48f1b3fd36ff909faf78054f01da6ca279762c98ef8c43262747fcb",
+            "137c6b6919fec3ceecae3f06a08fd0a693dc1af9edbbf61ea91ca6190a75a03d",
+            "e6506b7dc8e2349b01db97ad7582d2913fba1a960ed9b6ad9644c01f62217d0e",
+        );
+    }
+
+    #[test]
+    fn test_dice_scheme_compat_split_root_vbmeta_pq_dice_known_answer() {
+        check_compat_split_root_vbmeta_known_answers(
+            AvfDiceScheme::CompatSplitRootVbmetaPqDice,
+            "87611722e35e2b306a5021d1d3b41aa6867a53dc91cfba6cf1ff0b10c4e3522e",
+            "8f6b011bd9e4026f78566c8d8f1e2aa12a3066fc61cb2bfc53eb39cd91da0718",
+            "474e0d6568bf809e08ff8c94dd4f746cf5dbc1d92d4b86aafc99678da7276c7c",
+        );
     }
 }
