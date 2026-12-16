@@ -45,21 +45,18 @@
 //! detail.
 
 use core::{arch::asm, convert::Infallible, mem::size_of, slice::from_raw_parts_mut};
-use liberror::{Error, Result};
+use liberror::Result;
 #[cfg(feature = "fuchsia")]
 use zbi::ZbiContainer;
 
-pub use x86_bootparam_defs::{boot_e820_entry as e820entry, boot_params, efi_info, setup_header};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Ref};
+pub use crate::x86_bootparam::{
+    BootParams, E820Entry, EfiInfo, SetupHeader, E820_MAX_ENTRIES_ZEROPAGE,
+};
 
-// Sector size is fixed to 512
-const SECTOR_SIZE: usize = 512;
 /// Boot sector and setup code section is 32K at most.
 const BOOT_SETUP_LOAD_SIZE: usize = 0x8000;
 /// Address for loading the protected mode kernel
 const LOAD_ADDR_HIGH: usize = 0x10_0000;
-// Flag value to use high address for protected mode kernel.
-const LOAD_FLAG_LOADED_HIGH: u8 = 0x1;
 
 /// In 64-bit boot protocol, the kernel is started by jumping to the
 /// 64-bit kernel entry point, which is the start address of loaded
@@ -112,91 +109,6 @@ pub const E820_ADDRESS_TYPE_UNUSABLE: u32 = 5;
 /// E820 PMEM address range type.
 pub const E820_ADDRESS_TYPE_PMEM: u32 = 7;
 
-/// Wrapper for `struct boot_params {}` C structure
-#[repr(transparent)]
-#[derive(Copy, Clone, Immutable, FromBytes, IntoBytes, KnownLayout)]
-pub struct BootParams(boot_params);
-
-impl BootParams {
-    /// Cast a bytes into a reference of BootParams header
-    pub fn from_bytes_ref(buffer: &[u8]) -> Result<&BootParams> {
-        Ok(Ref::into_ref(
-            Ref::<_, BootParams>::new_from_prefix(buffer)
-                .ok_or(Error::BufferTooSmall(Some(size_of::<BootParams>())))?
-                .0,
-        ))
-    }
-
-    /// Cast a bytes into a mutable reference of BootParams header.
-    pub fn from_bytes_mut(buffer: &mut [u8]) -> Result<&mut BootParams> {
-        Ok(Ref::into_mut(
-            Ref::<_, BootParams>::new_from_prefix(buffer)
-                .ok_or(Error::BufferTooSmall(Some(size_of::<BootParams>())))?
-                .0,
-        ))
-    }
-
-    /// Return a mutable reference of the `setup_header` struct field in `boot_params`
-    pub fn setup_header_mut(&mut self) -> &mut setup_header {
-        &mut self.0.hdr
-    }
-
-    /// Return a const reference of the `setup_header` struct field in `boot_params`
-    pub fn setup_header_ref(&self) -> &setup_header {
-        &self.0.hdr
-    }
-
-    /// Checks whether image is valid and version is supported.
-    pub fn check(&self) -> Result<()> {
-        // Check magic.
-        if !(self.setup_header_ref().boot_flag == 0xAA55
-            && self.setup_header_ref().header.to_le_bytes() == *b"HdrS")
-        {
-            return Err(Error::BadMagic);
-        }
-
-        // Check if it is bzimage and version is supported.
-        if !(self.0.hdr.version >= 0x0206
-            && ((self.setup_header_ref().loadflags & LOAD_FLAG_LOADED_HIGH) != 0))
-        {
-            return Err(Error::UnsupportedVersion);
-        }
-
-        Ok(())
-    }
-
-    /// Gets the number of sectors in the setup code section.
-    pub fn setup_sects(&self) -> usize {
-        match self.setup_header_ref().setup_sects {
-            0 => 4,
-            v => v as usize,
-        }
-    }
-
-    /// Gets the offset to the protected mode kernel in the image.
-    ///
-    /// The value is also the same as the sum of legacy boot sector plus setup code size.
-    pub fn kernel_off(&self) -> usize {
-        // one boot sector + setup sectors
-        (1 + self.setup_sects()) * SECTOR_SIZE
-    }
-
-    /// Gets e820 map entries.
-    pub fn e820_map(&mut self) -> &mut [e820entry] {
-        &mut self.0.e820_table[..]
-    }
-
-    /// Gets efi_info by copying.
-    pub fn get_efi_info(&self) -> efi_info {
-        self.0.efi_info
-    }
-
-    /// Sets efi_info by copying.
-    pub fn set_efi_info(&mut self, info: efi_info) {
-        self.0.efi_info = info;
-    }
-}
-
 /// Helper to setup boot params and relocate bzimage kernel.
 ///
 /// # Safety
@@ -248,23 +160,23 @@ unsafe fn setup_bzimage_boot_params<'a>(
 
     // Zeroizes the entire boot sector.
     boot_param_buffer.fill(0);
-    let source_header = *bootparam.setup_header_ref();
+    let source_header = bootparam.hdr;
     let bootparam_fixup = BootParams::from_bytes_mut(boot_param_buffer)?;
     // Only copies over the header. Leaves the rest zeroes.
-    *bootparam_fixup.setup_header_mut() = source_header;
+    bootparam_fixup.hdr = source_header;
 
     // Sets commandline.
     cmdline_buffer.clone_from_slice(cmdline);
-    bootparam_fixup.setup_header_mut().cmd_line_ptr = cmdline_start.try_into().unwrap();
-    bootparam_fixup.setup_header_mut().cmdline_size = cmdline.len().try_into().unwrap();
+    bootparam_fixup.hdr.cmd_line_ptr = cmdline_start.try_into().unwrap();
+    bootparam_fixup.hdr.cmdline_size = cmdline.len().try_into().unwrap();
 
     // Sets ramdisk address.
-    bootparam_fixup.setup_header_mut().ramdisk_image = (ramdisk.as_ptr() as usize).try_into()?;
-    bootparam_fixup.setup_header_mut().ramdisk_size = ramdisk.len().try_into()?;
+    bootparam_fixup.hdr.ramdisk_image = (ramdisk.as_ptr() as usize).try_into()?;
+    bootparam_fixup.hdr.ramdisk_size = ramdisk.len().try_into()?;
 
     // Sets to loader type "special loader". (Anything other than 0, otherwise linux kernel ignores
     // ramdisk.)
-    bootparam_fixup.setup_header_mut().type_of_loader = 0xff;
+    bootparam_fixup.hdr.type_of_loader = 0xff;
 
     Ok(bootparam_fixup)
 }
@@ -280,7 +192,7 @@ unsafe fn setup_bzimage_boot_params<'a>(
 /// * `cmdline`: Command line argument blob.
 ///
 /// * `mmap_cb`: A caller provided callback for setting the e820 memory map. The callback takes in a
-///   mutable reference of e820 map entries (&mut [e820entry]). On success, it should return the
+///   mutable reference of e820 map entries (&mut [E820Entry]). On success, it should return the
 ///   number of used entries. On error, it can return a `Error::MemoryMapCallbackError(<code>)` to
 ///   propagate a custom error code.
 ///
@@ -301,17 +213,17 @@ pub unsafe fn boot_linux_bzimage<F>(
     low_mem_addr: usize,
 ) -> Result<Infallible>
 where
-    F: FnOnce(&mut [e820entry], &mut efi_info) -> Result<u8>,
+    F: FnOnce(&mut [E820Entry], &mut EfiInfo) -> Result<u8>,
 {
     // SAFETY: Forwarding safety requirements to helper.
     let bootparam_fixup =
         unsafe { setup_bzimage_boot_params(kernel, ramdisk, cmdline, low_mem_addr)? };
 
     // Fix up e820 memory map.
-    let mut efi_info = bootparam_fixup.get_efi_info();
-    let num_entries = mmap_cb(bootparam_fixup.e820_map(), &mut efi_info)?;
-    bootparam_fixup.set_efi_info(efi_info);
-    bootparam_fixup.0.e820_entries = num_entries;
+    let mut efi_info = bootparam_fixup.efi_info;
+    let num_entries = mmap_cb(&mut bootparam_fixup.e820_table[..], &mut efi_info)?;
+    bootparam_fixup.efi_info = efi_info;
+    bootparam_fixup.e820_entries = num_entries;
 
     // Establish the segment state the 64-bit boot protocol requires, then enter the kernel.
     //

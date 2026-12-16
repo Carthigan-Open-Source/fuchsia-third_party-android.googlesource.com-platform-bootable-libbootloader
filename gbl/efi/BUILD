@@ -381,8 +381,7 @@ PROD_IMAGES = {
 
 # Collects only licenses used by shipping prod GBL EFI binaries per architecture
 # (excluding dev-only dependencies such as libzbi and smoltcp, and avoiding
-# cross-architecture notices such as ARM Trusted Firmware on x86_64 or musl on
-# aarch64).
+# cross-architecture notices such as ARM Trusted Firmware on x86_64).
 [
     merged_license(
         name = arch + "_prod_merged_license",

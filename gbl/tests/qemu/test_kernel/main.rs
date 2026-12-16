@@ -109,7 +109,7 @@ pub unsafe extern "C" fn kernel_main(boot_arg: *const u8) -> ! {
         // valid ramdisk address range, with no mutable Rust references to data pointed to by
         // `boot_arg` or `(ramdisk_image, ramdisk_image + ramdisk_size)`.
         let ramdisk_slice = unsafe {
-            let hdr = (*bp_ptr).setup_header_ref();
+            let hdr = &(*bp_ptr).hdr;
             from_raw_parts(hdr.ramdisk_image as *const u8, hdr.ramdisk_size as usize)
         };
         let bootconfig = extract_bootconfig(ramdisk_slice).unwrap();
