@@ -1,0 +1,153 @@
+# Copyright 2025 The BoringSSL Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@gbl//licensing:licenses.bzl", "generate_license")
+load("@gbl//toolchain:nasm.bzl", "nasm_cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load(
+    ":src/gen/sources.bzl",
+    "bcm_internal_headers",
+    "bcm_sources",
+    "bcm_sources_asm",
+    "bcm_sources_nasm",
+    "crypto_headers",
+    "crypto_internal_headers",
+    "crypto_sources",
+    "crypto_sources_asm",
+    "crypto_sources_nasm",
+    "rust_bssl_crypto_sources",
+    "test_support_sources_nasm",
+)
+
+package(
+    default_applicable_licenses = [":license"],
+    default_visibility = ["//visibility:public"],
+)
+
+generate_license(
+    name = "license",
+    package_name = "boringssl",
+)
+
+exports_files([
+    "LICENSE",
+    "src/rust/bssl-sys/wrapper.h",
+    "src/rust/bssl-crypto/src/ecdsa.rs",
+    "src/rust/bssl-crypto/src/ec.rs",
+    "src/rust/bssl-crypto/src/scoped.rs",
+])
+
+boringssl_baremetal_copts = [
+    "-DBORINGSSL_IMPLEMENTATION",
+    "-DOPENSSL_SMALL",
+    "-DOPENSSL_NO_FILESYSTEM",
+    "-DOPENSSL_NO_POSIX_IO",
+    "-DOPENSSL_NO_SOCK",
+    "-D_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE",
+    "-std=c++17",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wno-macro-redefined",
+    "-Wno-pass-failed",
+] + select({
+    "@platforms//cpu:aarch64": [
+        "-DOPENSSL_AARCH64",
+        "-Xclang -target-feature",
+        "-Xclang -sve",
+        "-DANDROID_BAREMETAL",
+    ],
+    "@gbl//toolchain:gbl_rust_host_x86_64": [
+        "-DOPENSSL_X86_64",
+        "-msse2",
+        "-Wno-unused-function",
+    ],
+    "@gbl//toolchain:gbl_rust_uefi_x86_64_any": [
+        "-DOPENSSL_X86_64",
+        "-msse2",
+        "-DANDROID_BAREMETAL",
+    ],
+    "//conditions:default": [
+        "-DOPENSSL_NO_ASM",
+        "-DANDROID_BAREMETAL",
+    ],
+})
+
+x86_64_asm_sources = [
+    "src/" + f
+    for f in bcm_sources_nasm + crypto_sources_nasm + test_support_sources_nasm
+    if "x86_64" in f or "avx2" in f
+]
+
+nasm_cc_library(
+    name = "crypto_asm_nasm",
+    srcs = x86_64_asm_sources,
+    hdrs = ["src/gen/boringssl_prefix_symbols_internal_x86_64_win_asm.inc"],
+    includes = ["src/gen"],
+)
+
+cc_library(
+    name = "crypto_asm",
+    srcs = select({
+        "@gbl//toolchain:gbl_rust_uefi_x86_64_any": [],
+        "//conditions:default": ["src/" + f for f in bcm_sources_asm + crypto_sources_asm],
+    }),
+    hdrs = ["src/" + f for f in crypto_headers],
+    copts = boringssl_baremetal_copts,
+    includes = ["src/include"],
+    visibility = ["//visibility:public"],
+    deps = select({
+        "@gbl//toolchain:gbl_rust_uefi_x86_64_any": [":crypto_asm_nasm"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
+    name = "crypto_baremetal",
+    srcs = ["src/" + f for f in bcm_sources + crypto_sources],
+    hdrs = ["src/" + f for f in crypto_headers + bcm_internal_headers + crypto_internal_headers] + ["src/rust/bssl-sys/wrapper.h"],
+    copts = boringssl_baremetal_copts + [
+        # This prevents BoringSsl from relying on Win32 specific libraries.
+        # Since they are not readily available on baremetal.
+        # And everything that is used would need to be implemented in GBL.
+        "-U_WIN32",
+    ],
+    includes = [
+        "src",
+        "src/include",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":crypto_asm",
+        "@gbl//libcxx:libcxx_c",
+    ],
+)
+
+filegroup(
+    name = "rust_bssl_crypto_sources",
+    srcs = ["src/" + f for f in rust_bssl_crypto_sources],
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "bssl_crypto",
+    srcs = [":rust_bssl_crypto_sources"],
+    crate_name = "bssl_crypto",
+    crate_root = "src/rust/bssl-crypto/src/lib.rs",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@gbl//libboringssl:bssl-sys",
+    ],
+)

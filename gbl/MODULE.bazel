@@ -1,0 +1,1305 @@
+"""GBL."""
+
+module(name = "gbl")
+
+bazel_dep(
+    name = "bazel_skylib",
+)
+bazel_dep(
+    name = "googletest",
+)
+bazel_dep(
+    name = "platforms",
+)
+bazel_dep(
+    name = "rules_cc",
+)
+bazel_dep(
+    name = "rules_license",
+)
+bazel_dep(
+    name = "rules_pkg",
+)
+bazel_dep(
+    name = "rules_python",
+)
+bazel_dep(
+    name = "rules_shell",
+)
+bazel_dep(
+    name = "rules_rust",
+)
+bazel_dep(
+    name = "rules_rust_bindgen",
+)
+
+gbl_repositories_ext = use_extension(
+    "//integration/aosp_uefi-gbl-mainline:workspace.bzl",
+    "gbl_repositories_ext",
+)
+use_repo(gbl_repositories_ext, "llvm_linux_x86_64_prebuilts")
+use_repo(gbl_repositories_ext, "rust_prebuilts")
+
+local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "local_repository")
+
+gbl_dev_only_repository = use_repo_rule("//toolchain:gbl_new_local_repository.bzl", "gbl_dev_only_repository")
+
+gbl_new_local_repository = use_repo_rule("//toolchain:gbl_new_local_repository.bzl", "gbl_new_local_repository")
+
+gbl_rust_crate_repository = use_repo_rule("//toolchain:gbl_new_local_repository.bzl", "gbl_rust_crate_repository")
+
+# Set up a repo to export LLVM tool/library/header/sysroot paths
+gbl_llvm_prebuilts = use_repo_rule("@gbl//toolchain:gbl_workspace_util.bzl", "gbl_llvm_prebuilts")
+
+gbl_config = use_repo_rule("@gbl//toolchain:gbl_workspace_util.bzl", "gbl_config")
+
+gbl_rust_crate_repository(
+    name = "acpi",
+    aliases = {
+        "@log_no_std": "log",
+    },
+    path = "external/rust/android-crates-io/crates/acpi",
+    deps = [
+        "@bit_field",
+        "@bitflags",
+        "@byteorder",
+        "@log_no_std",
+        "@pci_types",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "anstyle",
+    path = "external/rust/android-crates-io/crates/anstyle",
+)
+
+gbl_rust_crate_repository(
+    name = "arc_swap",
+    path = "external/rust/android-crates-io/crates/arc-swap",
+    proc_macro_deps = ["@rustversion"],
+)
+
+gbl_new_local_repository(
+    name = "arm_trusted_firmware",
+    build_file = "@gbl//libboot/aarch64_cache_helper:BUILD.arm_trusted_firmware.bazel",
+    path = "external/arm-trusted-firmware",
+)
+
+gbl_rust_crate_repository(
+    name = "arrayvec",
+    path = "external/rust/android-crates-io/crates/arrayvec",
+)
+
+gbl_new_local_repository(
+    name = "avb",
+    build_file = "@gbl//libavb:BUILD.avb.bazel",
+    exclude_files = [
+        # GBL provides its own sysdeps (@gbl//libavb:deps.c and @gbl//libavb:sysdeps).
+        "libavb/avb_sysdeps_posix.c",
+        # GBL provides its own avb_crypto_ops_impl.h (@gbl//libavb:avb_crypto_ops_impl).
+        "libavb/boringssl/avb_crypto_ops_impl.h",
+        # GBL provides its own SHA implementation (@gbl//libavb:avb_sha.c).
+        "libavb/boringssl/sha.c",
+        "libavb/crypto/avb_crypto_ops_impl.h",
+    ],
+    path = "external/avb",
+)
+
+gbl_rust_crate_repository(
+    name = "base64",
+    path = "external/rust/android-crates-io/crates/base64",
+)
+
+gbl_new_local_repository(
+    name = "bindgen",
+    build_file_content = """exports_files(["bindgen"])""",
+    path = "prebuilts/clang-tools/linux-x86/bin",
+)
+
+gbl_rust_crate_repository(
+    name = "bit_field",
+    path = "external/rust/android-crates-io/crates/bit_field",
+)
+
+gbl_rust_crate_repository(
+    name = "bitflags",
+    path = "external/rust/android-crates-io/crates/bitflags",
+)
+
+gbl_rust_crate_repository(
+    name = "bitflags_1_3_2",
+    crate_name = "bitflags",
+    path = "external/rust/android-crates-io/extra_versions/crates/bitflags",
+    proc_macro_deps = [
+        "@rustversion",
+        "@serde_derive",
+    ],
+)
+
+gbl_new_local_repository(
+    name = "boringssl",
+    build_file = "@gbl//libboringssl:BUILD.boringssl.bazel",
+    exclude_files = [
+        # We replace the top-level BUILD file with our own.
+        "BUILD",
+        # Exclude this subdir build file, otherwise it masks rules we use from
+        # src/gen/sources.bzl by making them private.
+        "src/BUILD.bazel",
+    ],
+    path = "external/boringssl",
+)
+
+gbl_rust_crate_repository(
+    name = "byteorder",
+    path = "external/rust/android-crates-io/crates/byteorder",
+)
+
+gbl_rust_crate_repository(
+    name = "bytes",
+    path = "external/rust/android-crates-io/crates/bytes",
+)
+
+gbl_rust_crate_repository(
+    name = "cfg_if",
+    path = "external/rust/android-crates-io/crates/cfg-if",
+)
+
+gbl_rust_crate_repository(
+    name = "clap",
+    compile_data = ["examples/demo.md"],
+    crate_features = [
+        "derive",
+        "error-context",
+        "help",
+        "std",
+        "usage",
+    ],
+    path = "external/rust/android-crates-io/crates/clap",
+    proc_macro_deps = ["@clap_derive"],
+    deps = ["@clap_builder"],
+)
+
+gbl_rust_crate_repository(
+    name = "clap_builder",
+    compile_data = ["README.md"],
+    crate_features = [
+        "error-context",
+        "help",
+        "std",
+        "string",
+        "suggestions",
+        "usage",
+    ],
+    path = "external/rust/android-crates-io/crates/clap_builder",
+    deps = [
+        "@anstyle",
+        "@clap_lex",
+        "@strsim",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "clap_derive",
+    compile_data = ["README.md"],
+    path = "external/rust/android-crates-io/crates/clap_derive",
+    rule = "rust_proc_macro",
+    deps = [
+        "@heck",
+        "@proc_macro2",
+        "@quote",
+        "@syn",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "clap_lex",
+    path = "external/rust/android-crates-io/crates/clap_lex",
+)
+
+gbl_rust_crate_repository(
+    name = "const_fn",
+    path = "external/rust/android-crates-io/crates/const_fn",
+    rule = "rust_proc_macro",
+)
+
+gbl_rust_crate_repository(
+    name = "crc32fast",
+    path = "external/rust/android-crates-io/crates/crc32fast",
+    # Fastboot/GPT CRC32 hashing: keep hot loops optimized and inline slice lookups.
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+    deps = ["@cfg_if"],
+)
+
+gbl_rust_crate_repository(
+    name = "downcast",
+    crate_features = [
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/downcast",
+)
+
+gbl_rust_crate_repository(
+    name = "either",
+    crate_features = [
+        "default",
+        "use_std",
+    ],
+    path = "external/rust/android-crates-io/crates/either",
+)
+
+gbl_rust_crate_repository(
+    name = "env_filter",
+    crate_features = ["std"],
+    path = "external/rust/android-crates-io/crates/env_filter",
+    deps = ["@log"],
+)
+
+gbl_rust_crate_repository(
+    name = "env_logger",
+    path = "external/rust/android-crates-io/crates/env_logger",
+    deps = [
+        "@env_filter",
+        "@log",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "enumn",
+    path = "external/rust/android-crates-io/crates/enumn",
+    rule = "rust_proc_macro",
+    deps = [
+        "@proc_macro2",
+        "@quote",
+        "@syn",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "epoll",
+    path = "external/rust/android-crates-io/crates/epoll",
+    deps = [
+        "@bitflags",
+        "@libc",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "equivalent",
+    path = "external/rust/android-crates-io/crates/equivalent",
+)
+
+gbl_rust_crate_repository(
+    name = "errno",
+    crate_features = [
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/errno",
+    deps = ["@libc"],
+)
+
+gbl_rust_crate_repository(
+    name = "fastrand",
+    crate_features = [
+        "alloc",
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/fastrand",
+)
+
+gbl_rust_crate_repository(
+    name = "figment",
+    crate_features = ["yaml"],
+    path = "external/rust/android-crates-io/crates/figment",
+    deps = [
+        "@parking_lot",
+        "@serde",
+        "@serde_json",
+        "@serde_yaml",
+        "@tempfile",
+        "@toml_edit",
+        "@uncased",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "foldhash",
+    crate_features = [
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/foldhash",
+)
+
+gbl_rust_crate_repository(
+    name = "fragile",
+    path = "external/rust/android-crates-io/crates/fragile",
+)
+
+gbl_config(name = "gbl_config")
+
+gbl_llvm_prebuilts(name = "gbl_llvm_prebuilts")
+
+gbl_rust_crate_repository(
+    name = "getrandom",
+    compile_data = ["README.md"],
+    crate_features = ["std"],
+    path = "external/rust/android-crates-io/crates/getrandom",
+    deps = [
+        "@cfg_if",
+        "@libc",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "hash32",
+    path = "external/rust/android-crates-io/crates/hash32",
+    deps = ["@byteorder"],
+)
+
+gbl_rust_crate_repository(
+    name = "hashbrown",
+    crate_features = [
+        "default-hasher",
+        "equivalent",
+        "inline-more",
+        "raw-entry",
+    ],
+    path = "external/rust/android-crates-io/crates/hashbrown",
+    deps = [
+        "@equivalent",
+        "@foldhash",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "heapless",
+    path = "external/rust/android-crates-io/crates/heapless",
+    deps = [
+        "@hash32",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "heck",
+    path = "external/rust/android-crates-io/crates/heck",
+)
+
+# Not used by GBL itself, but by @zbi//:zbi_test (prebuilts/fuchsia_sdk/BUILD.bazel).
+gbl_rust_crate_repository(
+    name = "hex",
+    crate_features = [
+        "alloc",
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/hex",
+)
+
+gbl_rust_crate_repository(
+    name = "indexmap",
+    crate_features = [
+        "serde",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/indexmap",
+    deps = [
+        "@equivalent",
+        "@hashbrown",
+        "@serde_core",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "itertools",
+    crate_features = [
+        "default",
+        "use_std",
+        "use_alloc",
+    ],
+    path = "external/rust/android-crates-io/crates/itertools",
+    deps = ["@either"],
+)
+
+gbl_rust_crate_repository(
+    name = "itoa",
+    path = "external/rust/android-crates-io/crates/itoa",
+)
+
+gbl_rust_crate_repository(
+    name = "lazy_static",
+    path = "external/rust/android-crates-io/crates/lazy_static",
+)
+
+gbl_rust_crate_repository(
+    name = "libc",
+    crate_features = [
+        "default",
+        "extra_traits",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/libc",
+)
+
+gbl_rust_crate_repository(
+    name = "half",
+    crate_features = [],
+    path = "external/rust/android-crates-io/crates/half",
+    deps = [
+        "@cfg_if",
+        "@zerocopy",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "ciborium_io",
+    crate_features = [],
+    path = "external/rust/android-crates-io/crates/ciborium-io",
+)
+
+gbl_rust_crate_repository(
+    name = "ciborium_ll",
+    crate_features = [],
+    path = "external/rust/android-crates-io/crates/ciborium-ll",
+    deps = [
+        "@ciborium_io",
+        "@half",
+    ],
+)
+
+gbl_new_local_repository(
+    name = "libfdt_c",
+    build_file = "@gbl//libfdt:BUILD.libfdt_c.bazel",
+    # The upstream build rule almost works for us, but we want to inject
+    # license information and instrumentation hooks.
+    exclude_files = ["BUILD.bazel"],
+    path = "external/dtc",
+)
+
+gbl_new_local_repository(
+    name = "libufdt_c",
+    build_file = "@gbl//libfdt:BUILD.libufdt_c.bazel",
+    path = "external/libufdt",
+)
+
+gbl_new_local_repository(
+    name = "linux_x86_64_sysroot",
+    build_file = "@gbl//libboot:BUILD.linux_x86_64_sysroot.bazel",
+    path = "prebuilts/kernel-build-tools/sysroots/x86_64-unknown-linux-musl",
+)
+
+gbl_rust_crate_repository(
+    name = "lock_api",
+    crate_features = [
+        "arc_lock",
+        "atomic_usize",
+        "default",
+    ],
+    path = "external/rust/android-crates-io/crates/lock_api",
+    deps = ["@scopeguard"],
+)
+
+gbl_rust_crate_repository(
+    name = "log",
+    crate_features = [
+        "std",
+        "alloc",
+    ],
+    path = "external/rust/android-crates-io/crates/log",
+)
+
+gbl_rust_crate_repository(
+    name = "log_no_std",
+    path = "external/rust/android-crates-io/crates/log",
+)
+
+gbl_rust_crate_repository(
+    name = "lz4_flex",
+    crate_features = ["safe-decode"],
+    path = "external/rust/android-crates-io/crates/lz4_flex",
+    # Kernel decompression: keep it fast.
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "managed",
+    crate_features = ["map"],
+    path = "external/rust/android-crates-io/crates/managed",
+)
+
+gbl_rust_crate_repository(
+    name = "memchr",
+    crate_features = [
+        "alloc",
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/memchr",
+)
+
+gbl_rust_crate_repository(
+    name = "memoffset",
+    path = "external/rust/android-crates-io/crates/memoffset",
+)
+
+gbl_new_local_repository(
+    name = "mkbootimg",
+    exist_marker_path = "repo_exists",
+    path = "tools/mkbootimg",
+)
+
+gbl_rust_crate_repository(
+    name = "mockall",
+    path = "external/rust/android-crates-io/crates/mockall",
+    proc_macro_deps = ["@mockall_derive"],
+    deps = [
+        "@cfg_if",
+        "@downcast",
+        "@fragile",
+        "@lazy_static",
+        "@predicates",
+        "@predicates_tree",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "mockall_derive",
+    path = "external/rust/android-crates-io/crates/mockall_derive",
+    rule = "rust_proc_macro",
+    deps = [
+        "@cfg_if",
+        "@proc_macro2",
+        "@quote",
+        "@syn",
+    ],
+)
+
+gbl_new_local_repository(
+    name = "nasm",
+    build_file = "@gbl//libboringssl:BUILD.nasm.bazel",
+    exclude_files = [
+        "config/config.h",
+    ],
+    path = "external/nasm",
+)
+
+gbl_rust_crate_repository(
+    name = "nix",
+    crate_features = [
+        "event",
+        "feature",
+        "fs",
+        "inotify",
+        "ioctl",
+        "memoffset",
+        "mman",
+        "mount",
+        "net",
+        "poll",
+        "process",
+        "resource",
+        "sched",
+        "signal",
+        "socket",
+        "term",
+        "time",
+        "uio",
+        "user",
+    ],
+    path = "external/rust/android-crates-io/crates/nix",
+    rustc_flags = [
+        "--cfg=linux",
+        "--cfg=linux_android",
+    ],
+    deps = [
+        "@bitflags",
+        "@cfg_if",
+        "@libc",
+        "@memoffset",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "once_cell",
+    crate_features = [
+        "alloc",
+        "default",
+        "race",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/once_cell",
+)
+
+gbl_new_local_repository(
+    name = "open_dice",
+    build_file = "@gbl//libopendice:BUILD.open_dice.bazel",
+    path = "external/open-dice",
+)
+
+gbl_rust_crate_repository(
+    name = "parking_lot",
+    crate_features = [
+        "arc_lock",
+        "default",
+    ],
+    path = "external/rust/android-crates-io/crates/parking_lot",
+    deps = [
+        "@lock_api",
+        "@parking_lot_core",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "parking_lot_core",
+    path = "external/rust/android-crates-io/crates/parking_lot_core",
+    deps = [
+        "@cfg_if",
+        "@libc",
+        "@smallvec",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "pci_types",
+    path = "external/rust/android-crates-io/crates/pci_types",
+    deps = [
+        "@bit_field",
+        "@bitflags",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "predicates",
+    path = "external/rust/android-crates-io/crates/predicates",
+    deps = [
+        "@itertools",
+        "@predicates_core",
+        "@termcolor",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "predicates_core",
+    path = "external/rust/android-crates-io/crates/predicates-core",
+)
+
+gbl_rust_crate_repository(
+    name = "predicates_tree",
+    path = "external/rust/android-crates-io/crates/predicates-tree",
+    deps = [
+        "@predicates_core",
+        "@termtree",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "proc_macro2",
+    crate_features = [
+        "default",
+        "proc-macro",
+        "span-locations",
+    ],
+    path = "external/rust/android-crates-io/crates/proc-macro2",
+    deps = ["@unicode_ident"],
+)
+
+gbl_rust_crate_repository(
+    name = "quote",
+    crate_features = [
+        "default",
+        "proc-macro",
+    ],
+    path = "external/rust/android-crates-io/crates/quote",
+    deps = ["@proc_macro2"],
+)
+
+gbl_rust_crate_repository(
+    name = "rustix",
+    aliases = {
+        "@errno": "libc_errno",
+    },
+    crate_features = [
+        "alloc",
+        "event",
+        "fs",
+        "libc",
+        "libc_errno",
+        "mm",
+        "net",
+        "param",
+        "pipe",
+        "std",
+        "use-libc",
+        "use-libc-auxv",
+    ],
+    path = "external/rust/android-crates-io/crates/rustix",
+    rustc_flags = [
+        "--cfg=libc",
+        "--cfg=rustix_no_linux_raw",
+        "--cfg=linux_kernel",
+        "--cfg=linux_like",
+    ],
+    deps = [
+        "@bitflags",
+        "@errno",
+        "@libc",
+    ],
+)
+
+gbl_new_local_repository(
+    name = "rustversion",
+    build_file = "@gbl//rustversion:BUILD.rustversion.bazel",
+    path = "external/rust/android-crates-io/crates/rustversion",
+)
+
+gbl_rust_crate_repository(
+    name = "ryu",
+    path = "external/rust/android-crates-io/crates/ryu",
+)
+
+gbl_rust_crate_repository(
+    name = "safe_mmio",
+    path = "external/rust/android-crates-io/crates/safe-mmio",
+    deps = ["@zerocopy_alloc"],
+)
+
+gbl_rust_crate_repository(
+    name = "scopeguard",
+    crate_features = [
+        "default",
+        "use_std",
+    ],
+    path = "external/rust/android-crates-io/crates/scopeguard",
+)
+
+gbl_rust_crate_repository(
+    name = "serde",
+    crate_features = [
+        "default",
+        "derive",
+        "rc",
+        "serde_derive",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/serde",
+    proc_macro_deps = ["@serde_derive"],
+    rustc_env = {
+        "OUT_DIR": "../out",
+    },
+    deps = ["@serde_core"],
+)
+
+gbl_rust_crate_repository(
+    name = "serde_core",
+    crate_features = [
+        "rc",
+        "result",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/serde_core",
+    rustc_env = {
+        "OUT_DIR": "../out",
+    },
+)
+
+gbl_rust_crate_repository(
+    name = "serde_derive",
+    path = "external/rust/android-crates-io/crates/serde_derive",
+    rule = "rust_proc_macro",
+    deps = [
+        "@proc_macro2",
+        "@quote",
+        "@syn",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "serde_json",
+    crate_features = [
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/serde_json",
+    rustc_env = {
+        "OUT_DIR": "../out",
+    },
+    rustc_flags = [
+        "--cfg",
+        "fast_arithmetic=\\\"64\\\"",
+    ],
+    deps = [
+        "@itoa",
+        "@memchr",
+        "@ryu",
+        "@serde_core",
+        "@zmij",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "serde_spanned",
+    crate_features = [
+        "serde",
+    ],
+    path = "external/rust/android-crates-io/crates/serde_spanned",
+    deps = ["@serde_core"],
+)
+
+gbl_rust_crate_repository(
+    name = "serde_yaml",
+    path = "external/rust/android-crates-io/crates/serde_yaml",
+    deps = [
+        "@indexmap",
+        "@itoa",
+        "@ryu",
+        "@serde",
+        "@unsafe_libyaml",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "smallvec",
+    crate_features = [
+        "const_generics",
+        "const_new",
+        "write",
+    ],
+    path = "external/rust/android-crates-io/crates/smallvec",
+)
+
+gbl_new_local_repository(
+    name = "smoltcp",
+    build_file = "@gbl//smoltcp:BUILD.smoltcp.bazel",
+    path = "external/rust/android-crates-io/crates/smoltcp",
+)
+
+gbl_rust_crate_repository(
+    name = "spin",
+    crate_features = [
+        "mutex",
+        "once",
+        "spin_mutex",
+    ],
+    path = "external/rust/android-crates-io/crates/spin",
+)
+
+gbl_rust_crate_repository(
+    name = "static_assertions",
+    path = "external/rust/android-crates-io/crates/static_assertions",
+)
+
+gbl_rust_crate_repository(
+    name = "strsim",
+    path = "external/rust/android-crates-io/crates/strsim",
+)
+
+gbl_rust_crate_repository(
+    name = "syn",
+    crate_features = [
+        "clone-impls",
+        "default",
+        "derive",
+        "extra-traits",
+        "full",
+        "parsing",
+        "printing",
+        "proc-macro",
+        "quote",
+        "visit",
+        "visit-mut",
+    ],
+    path = "external/rust/android-crates-io/crates/syn",
+    deps = [
+        "@proc_macro2",
+        "@quote",
+        "@unicode_ident",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "tempfile",
+    path = "external/rust/android-crates-io/crates/tempfile",
+    deps = [
+        "@fastrand",
+        "@getrandom",
+        "@once_cell",
+        "@rustix",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "termcolor",
+    path = "external/rust/android-crates-io/crates/termcolor",
+)
+
+gbl_rust_crate_repository(
+    name = "termtree",
+    path = "external/rust/android-crates-io/crates/termtree",
+)
+
+gbl_rust_crate_repository(
+    name = "thiserror",
+    path = "external/rust/android-crates-io/crates/thiserror",
+    proc_macro_deps = ["@thiserror_impl"],
+    rustc_env = {
+        "OUT_DIR": "../out",
+    },
+)
+
+gbl_rust_crate_repository(
+    name = "thiserror_impl",
+    path = "external/rust/android-crates-io/crates/thiserror-impl",
+    rule = "rust_proc_macro",
+    deps = [
+        "@proc_macro2",
+        "@quote",
+        "@syn",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "toml_datetime",
+    crate_features = [
+        "alloc",
+        "serde",
+    ],
+    path = "external/rust/android-crates-io/crates/toml_datetime",
+    deps = ["@serde_core"],
+)
+
+gbl_rust_crate_repository(
+    name = "toml_edit",
+    crate_features = [
+        "default",
+        "display",
+        "parse",
+    ],
+    path = "external/rust/android-crates-io/crates/toml_edit",
+    deps = [
+        "@indexmap",
+        "@serde_core",
+        "@serde_spanned",
+        "@toml_datetime",
+        "@toml_parser",
+        "@toml_writer",
+        "@winnow",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "toml_parser",
+    crate_features = [
+        "alloc",
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/toml_parser",
+    deps = ["@winnow"],
+)
+
+gbl_rust_crate_repository(
+    name = "toml_writer",
+    crate_features = [
+        "alloc",
+        "default",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/toml_writer",
+)
+
+gbl_rust_crate_repository(
+    name = "uncased",
+    crate_features = ["alloc"],
+    path = "external/rust/android-crates-io/crates/uncased",
+    deps = ["@serde"],
+)
+
+gbl_rust_crate_repository(
+    name = "unicode_ident",
+    path = "external/rust/android-crates-io/crates/unicode-ident",
+)
+
+gbl_rust_crate_repository(
+    name = "unsafe_libyaml",
+    path = "external/rust/android-crates-io/crates/unsafe-libyaml",
+)
+
+gbl_rust_crate_repository(
+    name = "uuid",
+    path = "external/rust/android-crates-io/crates/uuid",
+)
+
+gbl_rust_crate_repository(
+    name = "vhost",
+    crate_features = [
+        "default",
+        "vhost-user",
+        "vhost-user-backend",
+        "vhost-user-slave",
+    ],
+    path = "external/rust/android-crates-io/crates/vhost",
+    deps = [
+        "@bitflags",
+        "@libc",
+        "@uuid",
+        "@vm_memory",
+        "@vmm_sys_util",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "vhost_device_vsock",
+    crate_features = [
+        "backend_vsock",
+        "default",
+        "libc",
+        "vsock",
+    ],
+    path = "external/rust/android-crates-io/crates/vhost-device-vsock",
+    rule = "rust_binary",
+    deps = [
+        "@byteorder",
+        "@clap",
+        "@env_logger",
+        "@epoll",
+        "@figment",
+        "@libc",
+        "@log",
+        "@serde",
+        "@thiserror",
+        "@vhost",
+        "@vhost_user_backend",
+        "@virtio_bindings",
+        "@virtio_queue",
+        "@virtio_vsock",
+        "@vm_memory",
+        "@vmm_sys_util",
+        "@vsock",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "vhost_user_backend",
+    path = "external/rust/android-crates-io/crates/vhost-user-backend",
+    deps = [
+        "@libc",
+        "@log",
+        "@vhost",
+        "@virtio_bindings",
+        "@virtio_queue",
+        "@vm_memory",
+        "@vmm_sys_util",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "virtio_bindings",
+    path = "external/rust/android-crates-io/crates/virtio-bindings",
+)
+
+gbl_rust_crate_repository(
+    name = "virtio_drivers",
+    aliases = {
+        "@log_no_std": "log",
+    },
+    crate_features = ["alloc"],
+    path = "external/rust/android-crates-io/crates/virtio-drivers",
+    proc_macro_deps = ["@enumn"],
+    deps = [
+        "@bitflags",
+        "@log_no_std",
+        "@safe_mmio",
+        "@thiserror",
+        "@zerocopy_alloc",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "virtio_queue",
+    license_bsd_type = [
+        "@rules_license//licenses/spdx:BSD-3-Clause",
+    ],
+    path = "external/rust/android-crates-io/crates/virtio-queue",
+    deps = [
+        "@log",
+        "@virtio_bindings",
+        "@vm_memory",
+        "@vmm_sys_util",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "virtio_vsock",
+    path = "external/rust/android-crates-io/crates/virtio-vsock",
+    deps = [
+        "@virtio_bindings",
+        "@virtio_queue",
+        "@vm_memory",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "vm_memory",
+    crate_features = [
+        "arc-swap",
+        "backend-atomic",
+        "backend-bitmap",
+        "backend-mmap",
+        "default",
+        "rawfd",
+    ],
+    path = "external/rust/android-crates-io/crates/vm-memory",
+    deps = [
+        "@arc_swap",
+        "@libc",
+        "@thiserror",
+    ],
+)
+
+gbl_new_local_repository(
+    name = "vmm",
+    build_file_content = """exports_files(glob(["**/*"]))""",
+    exist_marker_path = "repo_exists",
+    path = "prebuilts/vmm",
+)
+
+gbl_rust_crate_repository(
+    name = "vmm_sys_util",
+    license_bsd_type = ["@rules_license//licenses/spdx:BSD-3-Clause"],
+    path = "external/rust/android-crates-io/crates/vmm-sys-util",
+    deps = [
+        "@bitflags_1_3_2",
+        "@libc",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "vsock",
+    path = "external/rust/android-crates-io/crates/vsock",
+    deps = [
+        "@libc",
+        "@nix",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "volatile",
+    path = "external/rust/android-crates-io/crates/volatile",
+)
+
+gbl_rust_crate_repository(
+    name = "winnow",
+    crate_features = [
+        "alloc",
+        "ascii",
+        "binary",
+        "default",
+        "parser",
+        "std",
+    ],
+    path = "external/rust/android-crates-io/crates/winnow",
+)
+
+gbl_rust_crate_repository(
+    name = "x86_64",
+    aliases = {
+        "@const_fn": "dep_const_fn",
+    },
+    crate_features = [
+        "abi_x86_interrupt",
+        "asm_const",
+        "const_fn",
+        "instructions",
+    ],
+    path = "external/rust/android-crates-io/crates/x86_64",
+    proc_macro_deps = [
+        "@const_fn",
+        "@rustversion",
+    ],
+    deps = [
+        "@bit_field",
+        "@bitflags",
+        "@volatile",
+    ],
+)
+
+local_repository(
+    name = "zbi_ungated",  # Raw prebuilt; depend on `@zbi` instead.
+    path = "prebuilts/fuchsia_sdk/",
+)
+
+gbl_dev_only_repository(
+    name = "zbi",
+    actual = "@zbi_ungated",
+    targets = ["zbi"],
+)
+
+gbl_rust_crate_repository(
+    name = "zerocopy",
+    crate_features = [
+        "derive",
+        "simd",
+        "zerocopy-derive",
+    ],
+    path = "external/rust/android-crates-io/crates/zerocopy",
+    proc_macro_deps = ["@zerocopy_derive"],
+)
+
+gbl_rust_crate_repository(
+    name = "zerocopy_alloc",
+    crate_features = [
+        "derive",
+        "simd",
+        "zerocopy-derive",
+        "alloc",
+    ],
+    crate_name = "zerocopy",
+    path = "external/rust/android-crates-io/crates/zerocopy",
+    proc_macro_deps = ["@zerocopy_derive"],
+)
+
+gbl_rust_crate_repository(
+    name = "zerocopy_derive",
+    path = "external/rust/android-crates-io/crates/zerocopy-derive",
+    rule = "rust_proc_macro",
+    deps = [
+        "@proc_macro2",
+        "@quote",
+        "@syn",
+    ],
+)
+
+gbl_rust_crate_repository(
+    name = "zeroize",
+    compile_data = ["README.md"],
+    path = "external/rust/android-crates-io/crates/zeroize",
+)
+
+gbl_rust_crate_repository(
+    name = "zmij",
+    path = "external/rust/android-crates-io/crates/zmij",
+)
+
+gbl_rust_crate_repository(
+    name = "zune_inflate",
+    crate_features = ["gzip"],
+    path = "external/rust/android-crates-io/crates/zune-inflate",
+    # Kernel decompression: keep it fast.
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+)
+
+# We don't register GBL toolchains here because they will be masked by toolchains from
+# `build/kleaf//:` as they are registered earlier. Instead, we will pass GBL toolchains via
+# bazel commandline argument "--extra_toolchains=@gbl//toolchain:all" when building GBL
+# targets, which allows them to be evaluated first during toolchain resolution.

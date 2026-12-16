@@ -1,0 +1,36 @@
+// Copyright (C) 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+/// Macro for defining Kibibyte-sized constants
+#[macro_export]
+macro_rules! KiB  (
+    ($x:expr) => {
+        $x*1024
+    }
+);
+const _: () = assert!(KiB!(1) == 1024, "KiB!(1) is wrong");
+const _: () = assert!(KiB!(5) == 5 * 1024, "KiB!(5) is wrong");
+
+/// Macro for defining Mebibyte-sized constants
+#[macro_export]
+macro_rules! MiB  (
+    ($x:expr) => {
+        $x*KiB!(1024)
+    }
+);
+const _: () = assert!(MiB!(1) == 1024 * 1024, "MiB!(1) is wrong");
+const _: () = assert!(MiB!(5) == 5 * 1024 * 1024, "MiB!(5) is wrong");
+
+pub use KiB;
+pub use MiB;

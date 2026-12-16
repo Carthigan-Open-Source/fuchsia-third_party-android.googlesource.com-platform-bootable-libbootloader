@@ -1,0 +1,20 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    chosen {
+        // To be appended by GBL.
+        bootargs_ext = "top_level_overlay_bootargs_ext";
+    };
+
+    fragment@0 {
+        target-path = "/chosen";
+        __overlay__ {
+            // Overridden by bootargs_ext in the second overlay, so this value should be ignored.
+            bootargs_ext = "fragment_overlay_bootargs_ext_ignored";
+            first_overlay {
+                overlay_a_property = "overlay_a_val";
+            };
+        };
+    };
+};

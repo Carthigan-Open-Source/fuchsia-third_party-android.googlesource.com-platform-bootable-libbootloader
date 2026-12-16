@@ -1,0 +1,145 @@
+# Copyright (C) 2023 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_stdlib_filegroup")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["bin/*"])
+
+filegroup(
+    name = "binaries",
+    srcs = glob([
+        "bin/*",
+        "lib/*",
+        "lib64/*",
+    ]),
+)
+
+# sysroot prebuilts for x86_64_unknown-linux-gnu
+rust_stdlib_filegroup(
+    name = "prebuilt_stdlibs",
+    srcs = glob(["lib/rustlib/x86_64-unknown-linux-gnu/lib/*"]),
+)
+
+# sysroot prebuilts for x86_64_unknown-linux-musl.
+# Exclude the self-contained/ subdirectory so self-contained/libc.a does not
+# shadow dynamic musl sysroot libraries when dynamic linking is requested (e.g. proc-macros).
+rust_stdlib_filegroup(
+    name = "stdlib_x86_64-unknown-linux-musl",
+    srcs = glob(
+        ["lib/rustlib/x86_64-unknown-linux-musl/lib/**"],
+        exclude = ["lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained/**"],
+    ),
+)
+
+# sysroot prebuilts for aarch64_unknown-uefi
+rust_stdlib_filegroup(
+    name = "aarch64-unknown-uefi_prebuilt_stdlibs",
+    srcs = glob(["lib/rustlib/aarch64-unknown-uefi/lib/*"]),
+)
+
+# sysroot prebuilts for x86_64-unknown-uefi
+rust_stdlib_filegroup(
+    name = "x86_64-unknown-uefi_prebuilt_stdlibs",
+    srcs = glob(["lib/rustlib/x86_64-unknown-uefi/lib/*"]),
+)
+
+rust_library(
+    name = "liballoc",
+    srcs = glob(["lib/rustlib/src/rust/library/alloc/src/**/*.rs"]),
+    compile_data = glob(
+        ["lib/rustlib/src/rust/library/alloc/src/**/*.md"],
+        allow_empty = True,
+    ),
+    crate_name = "alloc",
+    edition = "2024",
+    rustc_flags = ["--cap-lints=allow"],
+    deps = [
+        "libcompiler_builtins",
+        "libcore",
+    ],
+)
+
+rust_library(
+    name = "libcompiler_builtins",
+    srcs = glob([
+        "lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/**/*.rs",
+        "lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/**/*.rs",
+    ]),
+    compile_data = glob(
+        ["lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/**/*.md"],
+        allow_empty = True,
+    ),
+    # `rules_rust` does not expand Cargo feature dependencies (`default = ["arch"]`,
+    # `compiler-builtins = ["dep:core", "unmangled-names"]`), so list them explicitly.
+    crate_features = [
+        "arch",
+        "compiler-builtins",
+        "core",
+        "default",
+        "mem",
+        "unmangled-names",
+    ],
+    crate_name = "compiler_builtins",
+    edition = "2024",
+    rustc_flags = [
+        "--cap-lints=allow",
+        "--cfg=intrinsics_enabled",
+        # memcpy/memmove/memset/memcmp are hot and not part of LTO: keep them fast.
+        "-C",
+        "opt-level=3",
+    ] + select(
+        {
+            # Cargo's compiler-builtins build.rs enables `--cfg=mem_unaligned` on
+            # targets with hardware unaligned access (x86, x86_64, aarch64).
+            # That build script does not run here, so mirror it: without the
+            # cfg, memcpy/memmove fall back to the strict-alignment
+            # shift-and-OR word reassembly path for misaligned sources.
+            "@gbl//toolchain:gbl_rust_elf_riscv64": [],
+            "//conditions:default": ["--cfg=mem_unaligned"],
+        },
+    ) + select(
+        {
+            # This is needed otherwise x64 can't find __gnu_h2f_ieee/__gnu_f2h_ieee symbols.
+            "@gbl//toolchain:gbl_rust_uefi_x86_64": ["--cfg=f16_enabled"],
+            "@gbl//toolchain:gbl_rust_uefi_x86_64_debug": ["--cfg=f16_enabled"],
+            "@gbl//toolchain:gbl_rust_elf_x86_64": ["--cfg=f16_enabled"],
+            "//conditions:default": [],
+        },
+    ),
+    deps = ["libcore"],
+)
+
+rust_library(
+    name = "libcore",
+    srcs = glob([
+        "lib/rustlib/src/rust/library/core/src/**/*.rs",
+        "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/**/*.rs",
+        "lib/rustlib/src/rust/library/portable-simd/crates/core_simd/src/**/*.rs",
+    ]),
+    compile_data = glob(
+        [
+            "lib/rustlib/src/rust/library/core/src/**/*.md",
+            "lib/rustlib/src/rust/library/core/primitive_docs/*.md",
+            "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src/**/*.md",
+            "lib/rustlib/src/rust/library/portable-simd/crates/core_simd/src/**/*.md",
+        ],
+        allow_empty = True,
+    ),
+    crate_features = ["stdsimd"],
+    crate_name = "core",
+    edition = "2024",
+    rustc_flags = ["--cap-lints=allow"],
+)

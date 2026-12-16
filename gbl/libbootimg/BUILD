@@ -1,0 +1,112 @@
+# Copyright (C) 2023-2024 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust_bindgen//:defs.bzl", "rust_bindgen")
+
+package(
+    default_applicable_licenses = ["@gbl//licensing:gbl_license"],
+    default_visibility = ["//visibility:public"],
+)
+
+# Newer version of `rust_bindgen` requires a `cc_library` target that actually produces a static
+# library and instead of only headers. Thus we generate a placeholder source file to meet the
+# requirement.
+genrule(
+    name = "bindgen_noop_cc",
+    outs = ["bindgen_noop_cc.cc"],
+    cmd = "touch $(OUTS)",
+)
+
+cc_library(
+    name = "bootimg_cc_header",
+    srcs = [
+        ":bindgen_noop_cc",
+    ],
+    hdrs = [
+        "bootimg_bindgen.h",
+        "mkbootimg/include/bootimg/bootimg.h",
+    ],
+    includes = ["mkbootimg/include"],
+)
+
+# The following genernates rust binding for C definitions in `bootimg.h`. It uses the same
+# parameters in script platform/system/tools/mkbootimg/rust/bindgen.sh used for generating the
+# checked-in version platform/system/tools/mkbootimg/rust/bootimg_priv.rs.
+
+BLOCKED_TYPES_RE = "__.+|.?int.+"
+
+BLOCKED_ITEMS_RE = "_.+|.?INT.+|PTR.+|ATOMIC.+|.+SOURCE|.+_H|SIG_.+|SIZE_.+|.?CHAR.+"
+
+CUSTOM_STRUCT_RE = "(vendor_)?(boot_img_hdr|ramdisk_table_entry)_v\\d+"
+
+CUSTOM_STRUCT_DERIVES = "Immutable,IntoBytes,FromBytes,KnownLayout,PartialEq,Copy,Clone,Debug"
+
+rust_bindgen(
+    name = "bootimg_defs_bindgen",
+    bindgen_flags = [
+        "--ctypes-prefix",
+        "core::ffi",
+        "--use-core",
+        "--with-derive-default",
+        "--blocklist-type={}".format(BLOCKED_TYPES_RE),
+        "--blocklist-item={}".format(BLOCKED_ITEMS_RE),
+        "--with-derive-custom-struct={}={}".format(
+            CUSTOM_STRUCT_RE,
+            CUSTOM_STRUCT_DERIVES,
+        ),
+        "--raw-line",
+        """
+#![allow(missing_docs)]
+#![allow(non_camel_case_types)]
+#![allow(non_snake_case)]
+#![cfg_attr(not(test), no_std)]
+use zerocopy::{Immutable, IntoBytes, FromBytes, KnownLayout};""",
+    ],
+    cc_lib = ":bootimg_cc_header",
+    clang_flags = [
+        "-x",
+        "c++",
+        "-nostdinc",
+    ],
+    header = "@gbl//libbootimg:bootimg_bindgen.h",
+)
+
+rust_library(
+    # The naming is expected by "mkbootimg/rust/bootimg.rs".
+    name = "bootimg_bindgen",
+    srcs = [":bootimg_defs_bindgen"],
+    deps = ["@zerocopy"],
+)
+
+rust_library(
+    name = "libbootimg",
+    srcs = [
+        "mkbootimg/rust/bootimg.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "bootimg",
+    deps = [
+        ":bootimg_bindgen",
+        "@gbl//liberror",
+        "@zerocopy",
+    ],
+)
+
+rust_test(
+    name = "libbootimg_test",
+    size = "small",
+    crate = ":libbootimg",
+)
