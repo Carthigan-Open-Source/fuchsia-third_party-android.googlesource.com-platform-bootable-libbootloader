@@ -469,8 +469,8 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
     fn disks(
         &self,
     ) -> &'b [GblDisk<
-        Disk<impl BlockIo + 'b, impl BufferPool + 'b>,
-        Gpt<impl DerefMut<Target = [u8]> + 'b>,
+        Disk<impl BlockIo + 'b + use<'a, 'b>, impl BufferPool + 'b + use<'a, 'b>>,
+        Gpt<impl DerefMut<Target = [u8]> + 'b + use<'a, 'b>>,
     >] {
         self.disks
     }

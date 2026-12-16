@@ -188,12 +188,72 @@ pub trait GblOps<'a> {
     /// required for features such as parallel fastboot flash, download and other commands. For
     /// implementation, this typically means that the `GblOps` object should hold a reference of the
     /// array instead of owning it.
+    ///
+    /// TODO(b/597072970): Deprecated temporary bridge; migrate callers to [`Self::num_disks`] and
+    /// [`Self::get_disk`].
     fn disks(
         &self,
     ) -> &'a [GblDisk<
-        Disk<impl BlockIo + 'a, impl BufferPool + 'a>,
-        Gpt<impl DerefMut<Target = [u8]> + 'a>,
+        Disk<impl BlockIo + 'a + use<'a, Self>, impl BufferPool + 'a + use<'a, Self>>,
+        Gpt<impl DerefMut<Target = [u8]> + 'a + use<'a, Self>>,
     >];
+
+    /// Returns the current number of block devices (`0..num_disks()`) on this platform.
+    ///
+    /// The count and indices may change across [`Self::rescan_disks`].
+    fn num_disks(&self) -> usize {
+        self.disks().len()
+    }
+
+    /// Returns a handle to block device `idx`.
+    ///
+    /// Note that the returned handle does not capture `&self`, so disk I/O and the rest of
+    /// `GblOps` methods remain independent and parallelizable (required for parallel fastboot
+    /// flashing, downloads, and other commands). Unlike [`Self::disks`], returning an owned
+    /// `Deref` handle per device allows backends to dynamically add, remove, or replace block
+    /// devices across [`Self::rescan_disks`].
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(disk)` if block device `idx` is present.
+    /// * `Err(Error::NotFound)` if `idx` is out of range or absent.
+    /// * `Err(Error::NotReady)` if block device `idx` needs to be reloaded or torn down (e.g., due
+    ///   to a media change) while a previously returned handle to that device is still in scope.
+    ///   Async callers with background I/O (such as fastboot) may yield and retry until in-flight
+    ///   tasks on that device release their handles; synchronous callers propagate the error.
+    fn get_disk(
+        &self,
+        idx: usize,
+    ) -> Result<
+        impl Deref<
+                Target = GblDisk<
+                    Disk<impl BlockIo + 'a + use<'a, Self>, impl BufferPool + 'a + use<'a, Self>>,
+                    Gpt<impl DerefMut<Target = [u8]> + 'a + use<'a, Self>>,
+                >,
+            >
+            + 'a
+            + use<'a, Self>,
+        Error,
+    > {
+        self.disks().get(idx).ok_or(Error::NotFound)
+    }
+
+    /// Re-discovers and refreshes the platform's block devices and their parsed GPT state.
+    ///
+    /// Block device indices are NOT guaranteed to remain stable across a rescan (firmware may add,
+    /// remove, or reorder handles). Callers must not assume cached indices (such as a fastboot
+    /// default block device) refer to the same device after `rescan_disks()` succeeds.
+    ///
+    /// Analogous to [`Self::sync_partition_buffer`], implementations should return
+    /// `Err(Error::NotReady)` if any previously returned disk handle is still in scope for a
+    /// device that needs to be torn down or replaced. Callers with background I/O (such as
+    /// fastboot async flash/erase tasks) must wait for in-flight tasks to drain and drop their
+    /// disk handles before calling `rescan_disks()`.
+    ///
+    /// Static-disk platforms inherit the default `Err(Error::Unsupported)`.
+    fn rescan_disks(&mut self) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
 
     /// Reads data from a partition.
     async fn read_from_partition<'b>(
@@ -910,10 +970,35 @@ impl<'r, 'a: 'r, T: GblOps<'a>> GblOps<'a> for RambootOps<'r, T> {
     fn disks(
         &self,
     ) -> &'a [GblDisk<
-        Disk<impl BlockIo + 'a, impl BufferPool + 'a>,
-        Gpt<impl DerefMut<Target = [u8]> + 'a>,
+        Disk<impl BlockIo + 'a + use<'r, 'a, T>, impl BufferPool + 'a + use<'r, 'a, T>>,
+        Gpt<impl DerefMut<Target = [u8]> + 'a + use<'r, 'a, T>>,
     >] {
         self.ops.disks()
+    }
+
+    fn num_disks(&self) -> usize {
+        self.ops.num_disks()
+    }
+
+    fn get_disk(
+        &self,
+        idx: usize,
+    ) -> Result<
+        impl Deref<
+                Target = GblDisk<
+                    Disk<impl BlockIo + 'a + use<'r, 'a, T>, impl BufferPool + 'a + use<'r, 'a, T>>,
+                    Gpt<impl DerefMut<Target = [u8]> + 'a + use<'r, 'a, T>>,
+                >,
+            >
+            + 'a
+            + use<'r, 'a, T>,
+        Error,
+    > {
+        self.ops.get_disk(idx)
+    }
+
+    fn rescan_disks(&mut self) -> Result<(), Error> {
+        self.ops.rescan_disks()
     }
 
     fn expected_os(&mut self) -> Result<Option<Os>, Error> {
@@ -1726,8 +1811,8 @@ pub(crate) mod test {
         fn disks(
             &self,
         ) -> &'a [GblDisk<
-            Disk<impl BlockIo + 'a, impl BufferPool + 'a>,
-            Gpt<impl DerefMut<Target = [u8]> + 'a>,
+            Disk<impl BlockIo + 'a + use<'a, 'p>, impl BufferPool + 'a + use<'a, 'p>>,
+            Gpt<impl DerefMut<Target = [u8]> + 'a + use<'a, 'p>>,
         >] {
             self.partitions
         }
@@ -2278,7 +2363,7 @@ pub(crate) mod test {
     #[derive(Default)]
     pub(crate) struct OpsAllUnsupported<'a>(FakeGblOps<'a, 'a>);
 
-    impl<'a> GblOps<'a> for OpsAllUnsupported<'_> {
+    impl<'a, 'p> GblOps<'a> for OpsAllUnsupported<'p> {
         fn console_out(&mut self) -> Option<&mut dyn Write> {
             Some(&mut self.0)
         }
@@ -2290,8 +2375,8 @@ pub(crate) mod test {
         fn disks(
             &self,
         ) -> &'a [GblDisk<
-            Disk<impl BlockIo + 'a, impl BufferPool + 'a>,
-            Gpt<impl DerefMut<Target = [u8]> + 'a>,
+            Disk<impl BlockIo + 'a + use<'a, 'p>, impl BufferPool + 'a + use<'a, 'p>>,
+            Gpt<impl DerefMut<Target = [u8]> + 'a + use<'a, 'p>>,
         >] {
             &[] as &[TestGblDisk]
         }
@@ -2763,5 +2848,28 @@ pub(crate) mod test {
         assert_eq!(ramboot_ops.get_slot_suffix(0), Ok(slots::Suffix::from_char('a').unwrap()));
         assert_eq!(ramboot_ops.get_slot_info(1).unwrap().suffix.as_char(), 'b');
         assert_eq!(ramboot_ops.get_current_slot().unwrap().suffix.as_char(), 'b');
+    }
+
+    #[test]
+    fn default_get_disk_and_rescan_disks() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"raw_a", vec![0u8; 4096]);
+        storage.add_raw_device(c"raw_b", vec![1u8; 8192]);
+        let mut gbl_ops = FakeGblOps::new(&storage);
+
+        assert_eq!(gbl_ops.num_disks(), 2);
+        let disk0 = gbl_ops.get_disk(0).unwrap();
+        let disk1 = gbl_ops.get_disk(1).unwrap();
+        assert!(gbl_ops.get_disk(2).is_err_and(|e| e == Error::NotFound));
+        // Returned handles must not borrow `&self`, so `&mut self` methods remain callable.
+        assert_eq!(gbl_ops.rescan_disks(), Err(Error::Unsupported));
+        assert_eq!(disk0.partition_io(Some("raw_a")).unwrap().size(), 4096);
+        assert_eq!(disk1.partition_io(Some("raw_b")).unwrap().size(), 8192);
+
+        let mut ramboot_ops = RambootOps { ops: &mut gbl_ops, ram_partitions: &[] };
+        assert_eq!(ramboot_ops.num_disks(), 2);
+        assert!(ramboot_ops.get_disk(0).is_ok());
+        assert!(ramboot_ops.get_disk(2).is_err_and(|e| e == Error::NotFound));
+        assert_eq!(ramboot_ops.rescan_disks(), Err(Error::Unsupported));
     }
 }
