@@ -24,6 +24,7 @@ license information. These utilities instead examine the package files to
 determine the correct licensing at build time.
 """
 
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load(
     "@rules_license//rules:gather_licenses_info.bzl",
     "gather_licenses_info",
@@ -265,13 +266,21 @@ def _merged_license_impl(ctx):
     license_files = write_licenses_info(ctx, ctx.attr.deps, json_map)
 
     # Run our custom formatter to generate our desired output format.
+    outputs = [ctx.outputs.out]
+    args = ctx.actions.args()
+    args.add(json_map)
+    args.add(ctx.outputs.out)
+    if ctx.outputs.summary_out:
+        outputs.append(ctx.outputs.summary_out)
+        args.add("--summary-out", ctx.outputs.summary_out)
+
     ctx.actions.run(
         executable = ctx.executable._formatter,
         # The JSON map gives us metadata so we can map packages to their
         # license, and the license files give us the actual license texts.
         inputs = [json_map] + license_files,
-        outputs = [ctx.outputs.out],
-        arguments = [json_map.path, ctx.outputs.out.path],
+        outputs = outputs,
+        arguments = [args],
         mnemonic = "MergeLicenses",
     )
 
@@ -289,6 +298,9 @@ merged_license = rule(
             doc = "The output filename.",
             mandatory = True,
         ),
+        "summary_out": attr.output(
+            doc = "Optional JSON summary output filename (SHA-256 + sorted packages).",
+        ),
         "_formatter": attr.label(
             default = Label("@gbl//licensing:license_formatter"),
             executable = True,
@@ -296,3 +308,21 @@ merged_license = rule(
         ),
     },
 )
+
+def frozen_license_test(name, actual, expected, failure_message = None, **kwargs):
+    """Verifies a merged_license summary_out matches a frozen golden file."""
+    kwargs.setdefault("size", "small")
+    diff_test(
+        name = name,
+        file1 = expected,
+        file2 = actual,
+        failure_message = failure_message or (
+            "Release branches freeze prod licenses so Android Settings can ship " +
+            "a frozen LICENSE_prod at " +
+            "platform/bootable/prebuilts/licenses/<major>/<arch>/LICENSE_prod. " +
+            "Avoid changing prod deps or merged license text on release branches; " +
+            "if unavoidable, refresh the golden summary (see gbl/licensing/README.md) " +
+            "and sync LICENSE_prod (and licenses/Android.bp if SPDX license_kinds changed)."
+        ),
+        **kwargs
+    )

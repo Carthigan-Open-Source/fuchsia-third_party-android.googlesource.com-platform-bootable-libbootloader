@@ -23,8 +23,11 @@ All `license()` declarations used must declare a unique `package_name` and a
 valid `license_text` that points to the full license file.
 """
 
+from __future__ import annotations
+
 import argparse
 import collections
+import hashlib
 import json
 import pathlib
 
@@ -122,22 +125,30 @@ def load_license_map(json_path: pathlib.Path) -> dict[str, str]:
   return license_by_package
 
 
-def write_merged_license(license_map: dict, out_path: pathlib.Path):
-  """Writes the merged license file.
+def write_merged_license(
+    license_map: dict,
+    out_path: pathlib.Path,
+    summary_out: pathlib.Path | None = None,
+):
+  """Writes the merged license file and optional summary file.
 
   Args:
       license_map: a {package_name : license_text} dict to write.
       out_path: the file path to write the final license text to.
+      summary_out: optional path to write JSON summary (SHA-256 + sorted
+          third-party packages).
   """
   # First pull out the top-level GBL license, we'll always list this separately first
   # for clarity even if the license text gets duplicated in our dependencies.
-  gbl_license_text = license_map.pop("GBL", None)
+  gbl_license_text = license_map.get("GBL")
   if not gbl_license_text:
     raise ValueError("GBL license not found in license map")
+  third_party = {k: v for k, v in license_map.items() if k != "GBL"}
+  sorted_packages = sorted(third_party.keys())
 
   # De-duplicate dependency licenses which match exactly.
   packages_by_license_text = collections.defaultdict(set)
-  for package, license_text in license_map.items():
+  for package, license_text in third_party.items():
     packages_by_license_text[license_text].add(package)
   # End up with a de-duped {(packages): text} dict.
   license_text_by_packages = {
@@ -148,7 +159,7 @@ def write_merged_license(license_map: dict, out_path: pathlib.Path):
   # Delimiters to use to separate sections.
   delimiter = ("=" * 80) + "\n"
 
-  with open(out_path, "w", encoding="utf-8") as f:
+  with open(out_path, "w", encoding="utf-8", newline="\n") as f:
     # GBL license first.
     f.write(delimiter)
     f.write("Generic Bootloader (GBL) License\n")
@@ -160,7 +171,7 @@ def write_merged_license(license_map: dict, out_path: pathlib.Path):
     f.write(delimiter)
     f.write("GBL Third-Party Software\n")
     f.write(delimiter)
-    for package in sorted(license_map.keys()):
+    for package in sorted_packages:
       f.write(f"{package}\n")
     f.write("\n")
 
@@ -171,6 +182,15 @@ def write_merged_license(license_map: dict, out_path: pathlib.Path):
       f.write(delimiter)
       f.write(license_text_by_packages[packages])
       f.write("\n\n")
+
+  if summary_out is not None:
+    digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    summary = {
+        "sha256": digest,
+        "third_party_packages": sorted_packages,
+    }
+    with open(summary_out, "w", encoding="utf-8", newline="\n") as f:
+      f.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
 
 
 def _parse_args() -> argparse.Namespace:
@@ -184,6 +204,11 @@ def _parse_args() -> argparse.Namespace:
   parser.add_argument(
       "out", type=pathlib.Path, help="Path to the output file to write"
   )
+  parser.add_argument(
+      "--summary-out",
+      type=pathlib.Path,
+      help="Optional path to write JSON summary (SHA-256 + sorted third-party packages)",
+  )
 
   return parser.parse_args()
 
@@ -192,7 +217,7 @@ def main() -> None:
   args = _parse_args()
 
   license_map = load_license_map(args.license_map)
-  write_merged_license(license_map, args.out)
+  write_merged_license(license_map, args.out, summary_out=args.summary_out)
 
 
 if __name__ == "__main__":
