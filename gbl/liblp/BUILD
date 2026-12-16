@@ -78,9 +78,29 @@ rust_library(
 
 rust_library(
     name = "liblp",
-    srcs = ["src/liblp.rs"],
+    srcs = [
+        "src/builder/import.rs",
+        "src/builder/mod.rs",
+        "src/builder/resize.rs",
+        "src/liblp.rs",
+        "src/parser.rs",
+        "src/serializer.rs",
+        "src/validation.rs",
+    ],
+    crate_root = "src/liblp.rs",
     deps = [
         ":liblp_bindgen",
+        "@zerocopy",
+    ],
+)
+
+# Builders for synthetic `super` metadata used by the `liblp` unit tests.
+rust_library(
+    name = "liblp_testutils",
+    testonly = True,
+    srcs = ["test/lib.rs"],
+    deps = [
+        ":liblp",
         "@zerocopy",
     ],
 )
@@ -89,13 +109,18 @@ rust_test(
     name = "liblp_test",
     size = "small",
     srcs = [
+        "src/builder_test.rs",
+        "src/import_test.rs",
         "src/liblp_test.rs",
         "src/parser_test.rs",
+        "src/resize_test.rs",
+        "src/serializer_test.rs",
     ],
     crate_root = "src/liblp_test.rs",
     data = ["@gbl//liblp/testdata"],
     deps = [
         ":liblp",
+        ":liblp_testutils",
         "@avb//:avb_bindgen",
         "@avb//:avb_crypto_ops_for_test",
         "@gbl//libavb:sysdeps",

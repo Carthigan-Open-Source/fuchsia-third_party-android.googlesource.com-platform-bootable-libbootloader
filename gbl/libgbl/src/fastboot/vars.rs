@@ -1019,7 +1019,7 @@ where
         }
 
         let mut hasher = Sha256::new();
-        let Ok(metadata) = liblp::parse(buffer, &mut hasher) else {
+        let Ok(metadata) = liblp::parse(buffer, 0, &mut hasher) else {
             return Ok(result);
         };
 

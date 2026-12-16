@@ -20,10 +20,30 @@
 extern crate avb_sysdeps;
 extern crate boringssl_sysdeps;
 
+mod builder_test;
+mod import_test;
 mod parser_test;
+mod resize_test;
+mod serializer_test;
 
 use avb_bindgen::{avb_sha256_final, avb_sha256_init, avb_sha256_update, AvbSHA256Ctx};
-use liblp::HashOps;
+use core::mem::size_of;
+use liblp::{
+    HashOps, LiblpError, LpMetadata, LpMetadataGeometry, MetadataBuilder, LP_METADATA_GEOMETRY_SIZE,
+};
+use zerocopy::{ByteSlice, IntoBytes};
+
+fn resize_partition<B: ByteSlice>(
+    m: &LpMetadata<B>,
+    name: &str,
+    sz: u64,
+    h: &mut impl HashOps,
+    out: &mut [u8],
+) -> Result<usize, LiblpError> {
+    let mut b = MetadataBuilder::from_metadata(m)?;
+    b.resize_partition(name, sz)?;
+    b.export(h, out)
+}
 
 #[derive(Default)]
 struct AvbHashOps {
@@ -55,6 +75,15 @@ impl HashOps for AvbHashOps {
         }
         self.ctx.buf
     }
+}
+
+/// Builds a `super_empty.img` blob: `geom` at offset 0 followed by the metadata `slot` at offset
+/// `LP_METADATA_GEOMETRY_SIZE`.
+fn super_empty_image(geom: &LpMetadataGeometry, slot: &[u8]) -> Vec<u8> {
+    let mut image = vec![0u8; LP_METADATA_GEOMETRY_SIZE as usize + slot.len()];
+    image[..size_of::<LpMetadataGeometry>()].copy_from_slice(geom.as_bytes());
+    image[LP_METADATA_GEOMETRY_SIZE as usize..].copy_from_slice(slot);
+    image
 }
 
 const TEST_DATA_PATH: &str = "../gbl+/liblp/testdata";
