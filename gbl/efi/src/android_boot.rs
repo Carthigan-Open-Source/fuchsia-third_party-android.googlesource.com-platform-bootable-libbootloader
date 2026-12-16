@@ -85,10 +85,10 @@ pub fn efi_android_boot(
                         return Err(Error::MemoryMapCallbackError(-1));
                     }
                     for (idx, mem) in efi_mmap.into_iter().enumerate() {
-                        e820_entries[idx] = boot::x86::e820entry {
+                        e820_entries[idx] = boot::x86::E820Entry {
                             addr: mem.physical_start,
                             size: mem.number_of_pages * EFI_PAGE_SIZE,
-                            type_: crate::utils::efi_to_e820_mem_type(mem.memory_type),
+                            r#type: crate::utils::efi_to_e820_mem_type(mem.memory_type),
                         };
                     }
                     Ok(efi_mmap.len().try_into().unwrap())

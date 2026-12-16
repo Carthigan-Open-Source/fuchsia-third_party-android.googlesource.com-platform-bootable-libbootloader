@@ -12,25 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
-load("@rules_license//rules:license.bzl", "license")
-
+# Host musl sysroot (`prebuilts/kernel-build-tools/sysroots/x86_64-unknown-linux-musl`).
+#
+# Used only as a directory root by `gbl/toolchain/gbl_workspace_util.bzl` for
+# the Linux host toolchain. Intentionally exports no build targets or files and
+# omits `default_applicable_licenses` so shipping GBL binaries cannot depend on
+# this package.
 package(
-    default_applicable_licenses = [":license"],
-    default_visibility = ["//visibility:public"],
-)
-
-# This package doesn't contain the standard MODULE_LICENSE_* marker file so we
-# have to manually define the license used here, which is MIT.
-license(
-    name = "license",
-    package_name = "musl",
-    license_kinds = ["@rules_license//licenses/spdx:MIT"],
-    license_text = "LICENSE",
-)
-
-cc_library(
-    name = "linux_x86_64_sysroot_include",
-    hdrs = glob(["include/**/*.h"]),
-    includes = ["include"],
+    default_visibility = ["//visibility:private"],
 )

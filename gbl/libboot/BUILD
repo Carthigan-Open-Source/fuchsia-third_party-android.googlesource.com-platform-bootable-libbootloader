@@ -13,61 +13,11 @@
 # limitations under the License.
 
 load("@gbl//toolchain:gbl_workspace_util.bzl", "ANDROID_RUST_LINTS")
-load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
-load("@rules_rust_bindgen//:defs.bzl", "rust_bindgen")
 
 package(
     default_applicable_licenses = ["@gbl//licensing:gbl_license"],
     default_visibility = ["//visibility:public"],
-)
-
-# Newer version of `rust_bindgen` requires a `cc_library` target that actually produces a static
-# library and instead of only headers. Thus we generate a placeholder source file to meet the
-# requirement.
-genrule(
-    name = "bindgen_noop_cc",
-    outs = ["bindgen_noop_cc.cc"],
-    cmd = "touch $(OUTS)",
-)
-
-cc_library(
-    name = "bindgen_cc_lib",
-    srcs = [":bindgen_noop_cc"],
-    deps = ["@linux_x86_64_sysroot//:linux_x86_64_sysroot_include"],
-)
-
-CUSTOM_DERIVES = "Immutable,IntoBytes,FromBytes"
-
-rust_bindgen(
-    name = "x86_bootparam_bindgen",
-    bindgen_flags = [
-        "--ctypes-prefix",
-        "core::ffi",
-        "--use-core",
-        "--allowlist-type",
-        "boot_params",
-        "--with-derive-default",
-        "--with-derive-custom-struct=.*={}".format(CUSTOM_DERIVES),
-        "--with-derive-custom-union=.*={}".format(CUSTOM_DERIVES),
-        "--raw-line",
-        """
-#![allow(non_camel_case_types)]
-#![allow(non_snake_case)]
-#![cfg_attr(not(test), no_std)]
-use zerocopy::{Immutable, IntoBytes, FromBytes};""",
-    ],
-    cc_lib = ":bindgen_cc_lib",
-    header = "@linux_x86_64_sysroot//:include/asm/bootparam.h",
-)
-
-rust_library(
-    name = "x86_bootparam_defs",
-    srcs = [":x86_bootparam_bindgen"],
-    crate_root = ":x86_bootparam_bindgen",
-    data = [":x86_bootparam_bindgen"],
-    rustc_flags = ["--cfg=zerocopy_derive_union_into_bytes"],
-    deps = ["@zerocopy"],
 )
 
 rust_library(
@@ -88,9 +38,6 @@ rust_library(
         "@gbl//toolchain:gbl_rust_uefi_aarch64_debug": [
             "@gbl//libboot/aarch64_cache_helper:aarch64_cache_helper_staticlib",
         ],
-        "@gbl//toolchain:gbl_rust_uefi_x86_64": [":x86_bootparam_defs"],
-        "@gbl//toolchain:gbl_rust_uefi_x86_64_debug": [":x86_bootparam_defs"],
-        "@gbl//toolchain:gbl_rust_host_x86_64": [":x86_bootparam_defs"],
         "//conditions:default": [],
     }) + select({
         "@gbl//toolchain:prod": [],
