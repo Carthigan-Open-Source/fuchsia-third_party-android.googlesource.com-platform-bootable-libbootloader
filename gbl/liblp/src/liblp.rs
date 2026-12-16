@@ -19,13 +19,20 @@
 
 #![no_std]
 
+use core::fmt::{Display, Formatter};
 use zerocopy::{ByteSlice, FromBytes, Immutable, IntoBytes, Ref};
 
 pub use liblp_bindgen::{
-    LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader, LpMetadataPartition,
-    LpMetadataPartitionGroup, LpMetadataTableDescriptor, LP_METADATA_GEOMETRY_MAGIC,
-    LP_METADATA_GEOMETRY_SIZE, LP_METADATA_HEADER_MAGIC, LP_PARTITION_RESERVED_BYTES,
+    LpMetadataBlockDevice, LpMetadataExtent, LpMetadataGeometry, LpMetadataHeader,
+    LpMetadataPartition, LpMetadataPartitionGroup, LpMetadataTableDescriptor,
+    LP_METADATA_GEOMETRY_MAGIC, LP_METADATA_GEOMETRY_SIZE, LP_METADATA_HEADER_MAGIC,
+    LP_PARTITION_RESERVED_BYTES, LP_SECTOR_SIZE,
 };
+
+/// Default GPT partition name holding logical partition metadata and extents.
+pub const SUPER_PARTITION_NAME: &str = "super";
+
+pub(crate) const SECTOR_BYTES: u64 = LP_SECTOR_SIZE as u64;
 
 /// Calculates the total size of metadata area in the super partition.
 /// This function may overflow, in which case the program may panic,
@@ -56,6 +63,51 @@ pub struct LpMetadata<B: ByteSlice> {
     pub extents: Ref<B, [LpMetadataExtent]>,
     /// List of partition groups, referenced by LpMetadataPartition.group_index
     pub groups: Ref<B, [LpMetadataPartitionGroup]>,
+    /// Physical block device entries holding logical extents (`block_devices[0]` is `super`).
+    pub block_devices: Ref<B, [LpMetadataBlockDevice]>,
+}
+
+impl<B: ByteSlice> LpMetadata<B> {
+    /// Finds a logical partition entry by its exact UTF-8 name.
+    pub fn find_partition(&self, target: &str) -> Option<&LpMetadataPartition> {
+        self.partitions.iter().find(|p| partition_name(p).ok() == Some(target))
+    }
+
+    /// Returns the slice of [`LpMetadataExtent`] entries belonging to `partition`.
+    pub fn partition_extents(
+        &self,
+        partition: &LpMetadataPartition,
+    ) -> Result<&[LpMetadataExtent], LiblpError> {
+        let start =
+            usize::try_from(partition.first_extent_index).map_err(|_| LiblpError::InvalidTable)?;
+        let count = usize::try_from(partition.num_extents).map_err(|_| LiblpError::InvalidTable)?;
+        let end = start.checked_add(count).ok_or(LiblpError::InvalidTable)?;
+        self.extents.get(start..end).ok_or(LiblpError::InvalidTable)
+    }
+
+    /// Computes the logical size in bytes of `partition` across all of its extents.
+    pub fn partition_size(&self, partition: &LpMetadataPartition) -> Result<u64, LiblpError> {
+        let mut total_sectors = 0u64;
+        for ext in self.partition_extents(partition)? {
+            total_sectors =
+                total_sectors.checked_add(ext.num_sectors).ok_or(LiblpError::ArithmeticOverflow)?;
+        }
+        total_sectors.checked_mul(SECTOR_BYTES).ok_or(LiblpError::ArithmeticOverflow)
+    }
+
+    /// Returns the [`LpMetadataPartitionGroup`] containing `partition`.
+    pub fn partition_group(
+        &self,
+        partition: &LpMetadataPartition,
+    ) -> Result<&LpMetadataPartitionGroup, LiblpError> {
+        let idx = usize::try_from(partition.group_index).map_err(|_| LiblpError::InvalidTable)?;
+        self.groups.get(idx).ok_or(LiblpError::InvalidTable)
+    }
+
+    /// Returns the primary `super` block device entry (`block_devices[0]`).
+    pub fn super_block_device(&self) -> Result<&LpMetadataBlockDevice, LiblpError> {
+        self.block_devices.first().ok_or(LiblpError::InvalidTable)
+    }
 }
 
 /// Possible errors when parsing super partition metadata
@@ -69,6 +121,50 @@ pub enum LiblpError {
     InvalidHeader,
     /// Checksum verification failed
     InvalidChecksum,
+    /// Metadata tables contain invalid descriptors, references, extents, or flags.
+    InvalidTable,
+    /// Integer overflow occurred while computing offsets, sector counts, or sizes.
+    ArithmeticOverflow,
+}
+
+impl Display for LiblpError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::BufferTooSmall => "LP metadata buffer too small",
+            Self::InvalidMagic => "Invalid LP metadata magic",
+            Self::InvalidHeader => "Invalid LP metadata header",
+            Self::InvalidChecksum => "LP metadata checksum mismatch",
+            Self::InvalidTable => "Invalid LP metadata table",
+            Self::ArithmeticOverflow => "Arithmetic overflow in LP metadata",
+        };
+        f.write_str(msg)
+    }
+}
+
+pub(crate) fn parse_name(bytes: &[u8]) -> Result<&str, LiblpError> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let name = core::str::from_utf8(&bytes[..end]).map_err(|_| LiblpError::InvalidTable)?;
+    if name.is_empty() {
+        return Err(LiblpError::InvalidTable);
+    }
+    Ok(name)
+}
+
+/// Extracts the UTF-8 name from an [`LpMetadataPartition`] entry.
+pub fn partition_name(partition: &LpMetadataPartition) -> Result<&str, LiblpError> {
+    parse_name(partition.name.as_bytes())
+}
+
+/// Extracts the UTF-8 name from an [`LpMetadataPartitionGroup`] entry.
+pub fn group_name(group: &LpMetadataPartitionGroup) -> Result<&str, LiblpError> {
+    parse_name(group.name.as_bytes())
+}
+
+/// Extracts the physical GPT partition name from an [`LpMetadataBlockDevice`] entry.
+pub fn block_device_partition_name(
+    block_device: &LpMetadataBlockDevice,
+) -> Result<&str, LiblpError> {
+    parse_name(block_device.partition_name.as_bytes())
 }
 
 fn get_primary_geometry_offset() -> usize {
@@ -270,5 +366,8 @@ pub fn parse<'a>(
 
     let groups_desc = &metadata.groups;
     let groups: Ref<_, [LpMetadataPartitionGroup]> = parse_table(table_buffer, groups_desc)?;
-    Ok(LpMetadata { geometry, metadata, partitions, extents, groups })
+    let block_devices_desc = &metadata.block_devices;
+    let block_devices: Ref<_, [LpMetadataBlockDevice]> =
+        parse_table(table_buffer, block_devices_desc)?;
+    Ok(LpMetadata { geometry, metadata, partitions, extents, groups, block_devices })
 }
