@@ -1776,6 +1776,12 @@ pub(crate) mod test {
             res
         }
 
+        /// Marks the fake device as unlocked.
+        pub fn unlocked(mut self) -> Self {
+            self.avb_device_status.is_unlocked = true;
+            self
+        }
+
         /// Configures the fake boot control backend to return `err` (e.g. `Error::Unsupported`
         /// or `Error::NotFound`) for slot operations.
         #[cfg(feature = "fuchsia")]

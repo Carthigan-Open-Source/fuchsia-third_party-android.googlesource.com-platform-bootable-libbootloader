@@ -3223,6 +3223,46 @@ pub(crate) mod test {
     use libtestutils::AlignedBuffer;
     use std::{cell::RefCell, collections::HashMap, ffi::CString};
 
+    /// Creates a [GblFastboot] named `$fb` for `$gbl_ops` in the caller's scope.
+    ///
+    /// `GblFastboot` borrows its buffer pool and task container, so they have to live in the
+    /// caller's scope too; a helper function can't return them together. The macro declares them
+    /// as hidden locals next to `$fb`.
+    ///
+    /// Optional arguments:
+    ///
+    /// * `buffers`: The download buffer pool. Defaults to one 128 KiB buffer.
+    /// * `data`: The [GblFbData]. Defaults to `Default::default()`.
+    ///
+    /// Use [GblFastboot::tasks] to access the task container.
+    macro_rules! gbl_fastboot {
+        (
+            $fb:ident,
+            $gbl_ops:expr
+            $(, buffers: $buffers:expr)?
+            $(, data: $data:expr)?
+            $(,)?
+        ) => {
+            let dl_buffers = gbl_fastboot!(
+                @or $($buffers)?,
+                Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1])
+            );
+            let tasks = vec![].into();
+            let disks = $gbl_ops.disks();
+            #[allow(unused_mut)]
+            let mut $fb = GblFastboot::new(
+                $gbl_ops,
+                disks,
+                Task::run,
+                &tasks,
+                &dl_buffers,
+                gbl_fastboot!(@or $($data)?, Default::default()),
+            );
+        };
+        (@or $value:expr, $default:expr) => { $value };
+        (@or , $default:expr) => { $default };
+    }
+
     impl<'a> PinFutContainer<'a> for Vec<(Pin<Box<dyn Future<Output = ()> + 'a>>, FutContext)> {
         fn add_with<F: Future<Output = ()> + 'a>(&mut self, f: impl FnOnce() -> F) {
             self.push((Box::pin(f()), FutContext { trace_config: true }));
@@ -3284,11 +3324,7 @@ pub(crate) mod test {
         block_id: Option<usize>,
         mode: ResolveMode,
     ) -> Result<(Option<&'a str>, Vec<(u32, String)>), Error> {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let gbl_fb = GblFastboot::new(gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, gbl_ops);
 
         let (basename, block_ids_and_parts) =
             gbl_fb.state.resolve_slotted_partitions(gbl_fb.gbl_ops, target, block_id, mode)?;
@@ -3493,21 +3529,11 @@ pub(crate) mod test {
     fn test_resolve_slotted_partitions_exact_match_without_slotting() {
         // Without slotting a trailing `_[a-z]` is never a slot suffix.
         for slot_count in [Ok(0), Err(Error::Unsupported), Err(Error::NotFound)] {
-            let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
             let mut storage = FakeGblOpsStorage::default();
             storage.add_raw_device(c"boot_a", vec![0u8; KiB!(4)]);
             let mut gbl_ops = FakeGblOps::new(&storage);
             gbl_ops.slot_count = Some(slot_count);
-            let tasks = vec![].into();
-            let parts = gbl_ops.disks();
-            let gbl_fb = GblFastboot::new(
-                &mut gbl_ops,
-                parts,
-                Task::run,
-                &tasks,
-                &dl_buffers,
-                Default::default(),
-            );
+            gbl_fastboot!(gbl_fb, &mut gbl_ops);
             let (basename, _) = gbl_fb
                 .state
                 .resolve_slotted_partitions(
@@ -3540,14 +3566,9 @@ pub(crate) mod test {
 
     #[test]
     fn test_get_var_gbl() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let storage = FakeGblOpsStorage::default();
         let mut gbl_ops = FakeGblOps::new(&storage);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
         check_var(
             &mut gbl_fb,
             FakeGblOps::GBL_TEST_VAR,
@@ -3559,17 +3580,12 @@ pub(crate) mod test {
 
     #[test]
     fn test_get_var_slot_info() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let storage = FakeGblOpsStorage::default();
         let mut gbl_ops = FakeGblOps::new(&storage);
         gbl_ops.slot_count = Some(Ok(3));
         gbl_ops.slot_infos =
             vec![Ok(slot('a')), Ok(slot_successful('b')), Ok(slot_unbootable('c'))];
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         check_var(&mut gbl_fb, "slot-count", "", "3");
         check_var(&mut gbl_fb, "current-slot", "", "a");
@@ -3586,7 +3602,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_get_var_partition_info() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
@@ -3598,15 +3613,10 @@ pub(crate) mod test {
         gbl_ops
             .partition_type
             .insert("userdata".to_owned(), FastbootPartitionType::from_slice(b"ext4").unwrap());
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         // Check different semantics
@@ -3659,21 +3669,15 @@ pub(crate) mod test {
 
     #[test]
     fn test_fastboot_getvar_dynamic_partitions_has_slot() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage.add_raw_device(c"super", *include_bytes!("../../../liblp/testdata/super.bin"));
         let mut gbl_ops = FakeGblOps::new(&storage);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         // Static GPT partition + super partition + dynamic partitions from super.bin
@@ -3696,7 +3700,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_stream_vars() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin",));
@@ -3705,15 +3708,10 @@ pub(crate) mod test {
         gbl_ops
             .partition_type
             .insert("userdata".to_owned(), FastbootPartitionType::from_slice(b"ext4").unwrap());
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         check_var(&mut gbl_fb, "stream-segment-size", "", "0x1000");
@@ -3721,7 +3719,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_get_var_block_geometry() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         // GPT test disks use 512-byte blocks and raw test disks use 1-byte blocks. Erase blocks
@@ -3739,15 +3736,10 @@ pub(crate) mod test {
             // Extended '/' syntax must not fall back to the platform.
             custom_var_entry(&["erase-block-size", "boot_a/2"], "0xdead"),
         ];
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         // Without a partition and default block, reports the maximum among all block devices.
@@ -3791,16 +3783,11 @@ pub(crate) mod test {
 
     #[test]
     fn test_get_var_block_geometry_no_disks() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let storage = FakeGblOpsStorage::default();
         let mut gbl_ops = FakeGblOps::new(&storage);
         // Without block devices, GBL leaves these variables to the platform.
         gbl_ops.custom_fastboot_vars = vec![custom_var_entry(&["erase-block-size"], "0x80000")];
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         check_var(&mut gbl_fb, "erase-block-size", "", "0x80000");
         check_var_failure(&mut gbl_fb, "logical-block-size", "");
@@ -3818,7 +3805,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_get_var_all() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         let fp_a = "google/cf_x86_64/vsoc_x86_64:15/MAIN/1001:userdebug/test-keys";
@@ -3839,15 +3825,10 @@ pub(crate) mod test {
         );
         let mut gbl_ops = FakeGblOps::new(&storage);
         gbl_ops.avb_ops.rollbacks.insert(0, Ok(0));
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         let mut logger = TestVarSender(vec![]);
@@ -3951,13 +3932,8 @@ pub(crate) mod test {
 
     #[test]
     fn test_get_var_all_dont_abort_on_individual_failures() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut gbl_ops = crate::ops::test::OpsAllUnsupported::default();
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         let mut logger = TestVarSender(vec![]);
         block_on(gbl_fb.get_var_all(&mut logger)).unwrap();
@@ -3981,7 +3957,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_virtual_partition_vars_getvar_and_getvar_all() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
@@ -4045,15 +4020,10 @@ pub(crate) mod test {
             custom_var_entry(&["has-slot:"], "no"),
         ];
 
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         // Custom scalar and virtual/dynamic partition vars fall back to `fastboot_variable`.
@@ -4197,7 +4167,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_virtual_partition_has_slot_when_slotting_unsupported() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
@@ -4215,15 +4184,10 @@ pub(crate) mod test {
             custom_var_entry(&["version-gbl"], "dont-care"),
             custom_var_entry(&["unlocked"], "yes"),
         ];
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         for slot_count_case in [Err(Error::Unsupported), Err(Error::NotFound), Ok(0)] {
@@ -4273,7 +4237,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_fastboot_getvar_has_slot_non_slot_suffix() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
@@ -4285,15 +4248,10 @@ pub(crate) mod test {
         // Conflicting platform override must be ignored/filtered because GBL natively owns
         // `protect_f` as an unslotted partition (`_f` is not in device slots `['a', 'b']`).
         gbl_ops.custom_fastboot_vars = vec![custom_var_entry(&["has-slot", "protect_f"], "yes")];
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         check_var(&mut gbl_fb, "has-slot", "protect_f", "no");
@@ -4375,7 +4333,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_get_var_fingerprint() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
         let mut storage = FakeGblOpsStorage::default();
         let fp_a = "google/cf_x86_64/vsoc_x86_64:15/MAIN/1001:userdebug/test-keys";
@@ -4425,15 +4382,10 @@ pub(crate) mod test {
         gbl_ops.avb_ops.rollbacks.insert(1, Ok(0));
         gbl_ops.slot_count = Some(Ok(4));
         gbl_ops.slot_infos = vec![Ok(slot('a')), Ok(slot('b')), Ok(slot('c')), Ok(slot('d'))];
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
 
         check_var(&mut gbl_fb, "fingerprint", "system_a", fp_a);
@@ -4449,15 +4401,10 @@ pub(crate) mod test {
 
     #[test]
     fn test_flash_invalid_partition_arg() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         let mut gbl_ops = FakeGblOps::new(&storage);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
         let resp: TestResponder = Default::default();
 
         // Flashing 1 byte.
@@ -4479,15 +4426,10 @@ pub(crate) mod test {
 
     #[test]
     fn test_erase_invalid_partition_arg() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         let mut gbl_ops = FakeGblOps::new(&storage);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
         let resp: TestResponder = Default::default();
 
         // Offset overflows
@@ -4503,17 +4445,12 @@ pub(crate) mod test {
 
     #[test]
     fn test_fetch_invalid_partition_arg() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_2.bin"));
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_2.bin"));
         let mut gbl_ops = FakeGblOps::new(&storage);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         // Missing mandatory block device ID for raw block partition.
         assert!(fetch(&mut gbl_fb, "//0/0", 0, 0).is_err());
@@ -4559,19 +4496,13 @@ pub(crate) mod test {
 
     #[test]
     fn test_fetch_raw_block() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         let disk_0 = include_bytes!("../../../libstorage/test/gpt_test_1.bin");
         let disk_1 = include_bytes!("../../../libstorage/test/gpt_test_2.bin");
         storage.add_gpt_device(disk_0);
         storage.add_gpt_device(disk_1);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         let off = 512;
         let size = 512;
@@ -4581,19 +4512,13 @@ pub(crate) mod test {
 
     #[test]
     fn test_fetch_raw_block_unlocked() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         let disk_0 = include_bytes!("../../../libstorage/test/gpt_test_1.bin");
         let disk_1 = include_bytes!("../../../libstorage/test/gpt_test_2.bin");
         storage.add_gpt_device(disk_0);
         storage.add_gpt_device(disk_1);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         let off = 512;
         let size = 512;
@@ -4613,19 +4538,13 @@ pub(crate) mod test {
 
     #[test]
     fn test_fetch_partition() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_2.bin"));
         storage.add_raw_device(c"raw_0", [0xaau8; KiB!(4)]);
         storage.add_raw_device(c"raw_1", [0x55u8; KiB!(8)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         let expect_boot_a = include_bytes!("../../../libstorage/test/boot_a.bin");
         let expect_boot_b = include_bytes!("../../../libstorage/test/boot_b.bin");
@@ -4702,20 +4621,14 @@ pub(crate) mod test {
     fn test_flash_partition() {
         let disk_0 = include_bytes!("../../../libstorage/test/gpt_test_1.bin");
         let disk_1 = include_bytes!("../../../libstorage/test/gpt_test_2.bin");
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(disk_0);
         storage.add_gpt_device(disk_1);
         storage.add_raw_device(c"raw_0", [0xaau8; KiB!(4)]);
         storage.add_raw_device(c"raw_1", [0x55u8; KiB!(8)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.current_slot = Some(Ok(1));
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         let expect_boot_a = include_bytes!("../../../libstorage/test/boot_a.bin");
         let expect_boot_b = include_bytes!("../../../libstorage/test/boot_b.bin");
@@ -4758,20 +4671,14 @@ pub(crate) mod test {
     fn test_flash_partition_sparse() {
         let raw = include_bytes!("../../testdata/sparse_test_raw.bin");
         let sparse = include_bytes!("../../testdata/sparse_test.bin");
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw", vec![0u8; raw.len()]);
         storage.add_raw_device(c"raw_0_a", vec![0u8; raw.len()]);
         storage.add_raw_device(c"raw_0_b", vec![0u8; raw.len()]);
         storage.add_raw_device(c"raw_1_b", vec![0u8; raw.len()]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.current_slot = Some(Ok(1));
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         let download = sparse.to_vec();
         let resp: TestResponder = Default::default();
@@ -4794,18 +4701,12 @@ pub(crate) mod test {
 
     #[test]
     fn test_flash_partition_ignore_slot_suffix_with_exact_match() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"boot_ab", [0xaau8; KiB!(4)]);
         storage.add_raw_device(c"boot", [0xaau8; KiB!(4)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.current_slot = Some(Ok(1));
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         // It should not attempt to write boot_a or boot_b partitions since there is a partition
         // of exact match.
@@ -4816,15 +4717,9 @@ pub(crate) mod test {
     #[cfg(not(feature = "gbl_dev"))]
     #[test]
     fn test_flash_rejects_missing_partition() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let storage = FakeGblOpsStorage::default();
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
         let listener: SharedTestListener = Default::default();
         listener.add_transport_input(b"flash:");
         use fastboot::process_next_command;
@@ -4862,12 +4757,10 @@ pub(crate) mod test {
     #[test]
     fn test_flash_partition_critical_slotted() {
         const INITIAL_CONTENTS: [u8; KiB!(4)] = [0x11u8; KiB!(4)];
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"critical_a", INITIAL_CONTENTS);
         storage.add_raw_device(c"critical_b", INITIAL_CONTENTS);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlockable = true;
         gbl_ops.current_slot = Some(Ok(1));
         // Mark the "critical" partition as critically-locked.
@@ -4876,11 +4769,7 @@ pub(crate) mod test {
             critical: Critical::Yes,
             ..Default::default()
         }]));
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         // All these variations should be guarded by the critical lock.
         assert_eq!(fb_flash(&mut gbl_fb, "critical"), FAIL_MESSAGE_CRITICAL_LOCK);
@@ -4913,12 +4802,10 @@ pub(crate) mod test {
     #[test]
     fn test_flash_partition_critical_unslotted() {
         const INITIAL_CONTENTS: [u8; KiB!(4)] = [0x11u8; KiB!(4)];
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"critical", INITIAL_CONTENTS);
         storage.add_raw_device(c"protect_f", INITIAL_CONTENTS);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlockable = true;
         gbl_ops.current_slot = Some(Ok(1));
         // Mark the "critical" and non-slot-suffixed "protect_f" partitions as critically-locked.
@@ -4934,11 +4821,7 @@ pub(crate) mod test {
                 ..Default::default()
             },
         ]));
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         // The exact names should be guarded by the critical lock.
         assert_eq!(fb_flash(&mut gbl_fb, "critical"), FAIL_MESSAGE_CRITICAL_LOCK);
@@ -4969,8 +4852,7 @@ pub(crate) mod test {
     /// Builds critically-locked fake ops with attributes `critical` and `protect_f` marked
     /// `Critical::Yes`.
     fn critical_lock_test_ops(storage: &FakeGblOpsStorage) -> FakeGblOps<'_, '_> {
-        let mut gbl_ops = FakeGblOps::new(storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(storage).unlocked();
         gbl_ops.avb_device_status.is_unlockable = true;
         gbl_ops.avb_partition_attributes = Some(Ok(vec![
             SpecializedPartition {
@@ -4996,7 +4878,6 @@ pub(crate) mod test {
             (Some(Ok(2)), vec![Ok(slot('a')), Err(Error::Other(None))]),
             (Some(Err(Error::UnsupportedVersion)), vec![Ok(slot('a')), Ok(slot('b'))]),
         ] {
-            let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
             let mut storage = FakeGblOpsStorage::default();
             for name in [c"critical_a", c"critical_b", c"protect_f", c"boot_a", c"boot_b"] {
                 storage.add_raw_device(name, [0x11u8; KiB!(4)]);
@@ -5004,16 +4885,7 @@ pub(crate) mod test {
             let mut gbl_ops = critical_lock_test_ops(&storage);
             gbl_ops.slot_count = slot_count;
             gbl_ops.slot_infos = slot_infos;
-            let tasks = vec![].into();
-            let parts = gbl_ops.disks();
-            let mut gbl_fb = GblFastboot::new(
-                &mut gbl_ops,
-                parts,
-                Task::run,
-                &tasks,
-                &dl_buffers,
-                Default::default(),
-            );
+            gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
             assert_eq!(fb_flash(&mut gbl_fb, "critical_a"), FAIL_MESSAGE_CRITICAL_LOCK);
             assert_eq!(fb_flash(&mut gbl_fb, "protect_f"), FAIL_MESSAGE_CRITICAL_LOCK);
@@ -5024,7 +4896,6 @@ pub(crate) mod test {
     #[test]
     fn test_flash_partition_critical_without_slotting() {
         // Without slotting, attributes are matched by the full partition name only.
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         for name in [c"critical_a", c"critical_b", c"protect_f"] {
             storage.add_raw_device(name, [0x11u8; KiB!(4)]);
@@ -5032,16 +4903,7 @@ pub(crate) mod test {
         let mut gbl_ops = critical_lock_test_ops(&storage);
         gbl_ops.slot_count = Some(Err(Error::Unsupported));
         gbl_ops.current_slot = Some(Err(Error::Unsupported));
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
-            &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            Default::default(),
-        );
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         assert_eq!(fb_flash(&mut gbl_fb, "protect_f"), FAIL_MESSAGE_CRITICAL_LOCK);
         // `critical` (attribute name) is not a partition, and `critical_a` is not matched by it.
@@ -5054,17 +4916,11 @@ pub(crate) mod test {
     #[test]
     fn test_flash_partition_raw_not_critical() {
         const INITIAL_CONTENTS: [u8; KiB!(8)] = [0x11u8; KiB!(8)];
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw", INITIAL_CONTENTS);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.current_slot = Some(Ok(1));
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         // If there are no critical partitions, then raw disk write is not critical either.
         check_flash_part(&mut gbl_fb, "/0/100", &[0x55u8; KiB!(4)]);
@@ -5075,11 +4931,9 @@ pub(crate) mod test {
     #[test]
     fn test_flash_partition_raw_critical() {
         const INITIAL_CONTENTS: [u8; KiB!(8)] = [0x11u8; KiB!(8)];
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw", INITIAL_CONTENTS);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlockable = true;
         gbl_ops.current_slot = Some(Ok(1));
         // If any partition is critically-locked - even partitions that don't currently exist
@@ -5089,11 +4943,7 @@ pub(crate) mod test {
             critical: Critical::Yes,
             ..Default::default()
         }]));
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         assert_eq!(fb_flash(&mut gbl_fb, "/0/100"), FAIL_MESSAGE_CRITICAL_LOCK);
 
@@ -5128,14 +4978,12 @@ pub(crate) mod test {
         let mut gpt_builder = storage[1].gpt_builder().unwrap();
         gpt_builder.add("sparse", [1u8; GPT_GUID_LEN], [1u8; GPT_GUID_LEN], 0, None).unwrap();
         block_on(gpt_builder.persist()).unwrap();
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
 
@@ -5173,20 +5021,18 @@ pub(crate) mod test {
         expected = "A Fastboot async task failed: Other(Some(\"test\")), context: flash:boot_a"
     )]
     fn test_async_flash_error() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage[0].get_blk_io().set_blocking(true);
         *storage[0].partition_io(None).unwrap().dev().io().error.borrow_mut() =
             Some(liberror::Error::Other(Some("test")));
 
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
 
@@ -5202,20 +5048,18 @@ pub(crate) mod test {
 
     #[test]
     fn test_async_erase() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         // Add blocking devices so they don't finish in a single poll.
         storage.add_raw_device(c"raw_0", [0xaau8; 4096]);
         storage[0].get_blk_io().set_blocking(true);
         storage.add_raw_device(c"raw_1", [0x55u8; 4096]);
         storage[1].get_blk_io().set_blocking(true);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
 
@@ -5258,16 +5102,14 @@ pub(crate) mod test {
 
     #[test]
     fn test_async_info_sent_reset() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw_0", [0xaau8; 4096]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let resp: TestResponder = Default::default();
         let expected_info = "Launched async task. Run \"oem gbl-sync-tasks\" to sync.";
 
@@ -5309,17 +5151,15 @@ pub(crate) mod test {
 
     #[test]
     fn test_async_erase_unsupported_fallback_to_zeroize() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw_0", [0xaau8; 4096]);
         storage[0].get_blk_io().error = Some(Error::Unsupported).into();
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let resp: TestResponder = Default::default();
         // Erases "raw_0".
         block_on(gbl_fb.erase("raw_0", &resp)).unwrap();
@@ -5334,20 +5174,18 @@ pub(crate) mod test {
         expected = "A Fastboot async task failed: Other(Some(\"test\")), context: erase:boot_a"
     )]
     fn test_async_erase_error() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage[0].get_blk_io().error = Some(Error::Other(Some("test"))).into();
 
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
 
         // Injects an error.
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
 
@@ -5361,19 +5199,17 @@ pub(crate) mod test {
 
     #[test]
     fn test_erase_multi_parts() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw_0_a", [0xaau8; KiB!(4)]);
         storage.add_raw_device(c"raw_0_b", [0xaau8; KiB!(8)]);
         storage.add_raw_device(c"raw_1_b", [0x55u8; KiB!(12)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.current_slot = Some(Ok(1));
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let resp: TestResponder = Default::default();
 
         // Erases "raw_0_a/b"
@@ -5416,12 +5252,11 @@ pub(crate) mod test {
     #[test]
     fn test_fdr_logic() {
         const INITIAL_CONTENTS: [u8; KiB!(4)] = [0x11u8; KiB!(4)];
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"userdata", INITIAL_CONTENTS);
         storage.add_raw_device(c"boot", INITIAL_CONTENTS);
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let counter = CounterCallback::new();
         let mut fdr_handler = counter.handler();
         gbl_ops.factory_data_reset_handler = Some(&mut fdr_handler);
@@ -5431,12 +5266,11 @@ pub(crate) mod test {
             fdr: Fdr::Yes,
             ..Default::default()
         }]));
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let resp: TestResponder = Default::default();
 
         // 1. FDR does not trigger on FDR partition fetch.
@@ -5490,14 +5324,13 @@ pub(crate) mod test {
     #[test]
     fn test_fdr_blocks_on_async_tasks() {
         const INITIAL_CONTENTS: [u8; KiB!(4)] = [0x11u8; KiB!(4)];
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         // Add blocking devices so they don't finish in a single poll.
         storage.add_raw_device(c"userdata", INITIAL_CONTENTS);
         storage[0].get_blk_io().set_blocking(true);
         storage.add_raw_device(c"boot", INITIAL_CONTENTS);
         storage[1].get_blk_io().set_blocking(true);
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let counter = CounterCallback::new();
         let mut fdr_handler = counter.handler();
         gbl_ops.factory_data_reset_handler = Some(&mut fdr_handler);
@@ -5507,12 +5340,11 @@ pub(crate) mod test {
             fdr: Fdr::Yes,
             ..Default::default()
         }]));
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
 
@@ -5553,7 +5385,6 @@ pub(crate) mod test {
 
     #[test]
     fn test_default_block() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         let disk_dup = include_bytes!("../../../libstorage/test/gpt_test_2.bin");
@@ -5563,13 +5394,8 @@ pub(crate) mod test {
         let raw_b = [0x55u8; KiB!(8)];
         storage.add_raw_device(c"raw", raw_a);
         storage.add_raw_device(c"raw", raw_b);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
         let resp: TestResponder = Default::default();
 
         let boot_a = include_bytes!("../../../libstorage/test/boot_a.bin");
@@ -5620,14 +5446,13 @@ pub(crate) mod test {
 
     #[test]
     fn test_set_default_block_invalid_arg() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let storage = FakeGblOpsStorage::default();
         let mut gbl_ops = FakeGblOps::new(&storage);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let resp: TestResponder = Default::default();
         // Missing block device ID.
         assert!(block_on(oem(&mut gbl_fb, "gbl-set-default-block ", &resp)).is_err());
@@ -5639,17 +5464,15 @@ pub(crate) mod test {
 
     #[test]
     fn test_reboot_sync_tasks() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage[0].get_blk_io().set_blocking(true);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
 
@@ -5677,17 +5500,15 @@ pub(crate) mod test {
 
     #[test]
     fn test_continue_sync_tasks() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage[0].get_blk_io().set_blocking(true);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
 
@@ -5762,8 +5583,7 @@ pub(crate) mod test {
         storage.add_raw_device(c"raw_0", [0u8; KiB!(4)]);
         storage.add_raw_device(c"raw_1", [0u8; KiB!(8)]);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -5853,8 +5673,7 @@ pub(crate) mod test {
     fn test_oem_add_staged_bootloader_file() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.get_zbi_bootloader_files_buffer().unwrap().fill(0);
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
@@ -5889,8 +5708,7 @@ pub(crate) mod test {
     fn test_oem_add_staged_bootloader_file_missing_file_name() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -5925,8 +5743,7 @@ pub(crate) mod test {
     fn test_oem_add_staged_bootloader_file_missing_download() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6041,14 +5858,9 @@ pub(crate) mod test {
 
     #[test]
     fn test_upload_staged_data_fail_when_locked() {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let storage = FakeGblOpsStorage::default();
         let mut gbl_ops = FakeGblOps::new(&storage);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops);
 
         gbl_fb.state.stage_data_type = Some(StageDataType::Trace);
 
@@ -6142,8 +5954,7 @@ pub(crate) mod test {
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_2.bin"));
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6295,8 +6106,7 @@ pub(crate) mod test {
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_2.bin"));
         storage.add_gpt_device(&disk);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6345,8 +6155,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(disk);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6375,8 +6184,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(disk);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
         // Download a bad GPT.
@@ -6416,8 +6224,7 @@ pub(crate) mod test {
         storage.add_gpt_device(disk_orig);
         storage.add_gpt_device(disk_orig);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6460,8 +6267,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw_0", vec![0u8; KiB!(1024)]);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6505,8 +6311,7 @@ pub(crate) mod test {
         storage.add_gpt_device(&disk);
         storage.add_raw_device(c"raw_1", raw_1);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6589,8 +6394,7 @@ pub(crate) mod test {
         storage.add_gpt_device(&valid_disk);
         storage.add_gpt_device(&unformatted);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6687,8 +6491,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(disk_orig);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlocked_critical = false;
         gbl_ops.avb_partition_attributes = Some(Ok(vec![SpecializedPartition {
             name: PartitionName::try_from("critical").unwrap(),
@@ -6740,8 +6543,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(disk_orig);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlocked_critical = true;
         gbl_ops.avb_partition_attributes = Some(Ok(vec![SpecializedPartition {
             name: PartitionName::try_from("critical").unwrap(),
@@ -6794,8 +6596,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(disk_orig);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlocked_critical = false;
         gbl_ops.avb_partition_attributes = Some(Ok(vec![SpecializedPartition {
             name: PartitionName::try_from("critical").unwrap(),
@@ -6838,8 +6639,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(disk_orig);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlocked_critical = true;
         gbl_ops.avb_partition_attributes = Some(Ok(vec![SpecializedPartition {
             name: PartitionName::try_from("critical").unwrap(),
@@ -6881,8 +6681,7 @@ pub(crate) mod test {
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_2.bin"));
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6924,8 +6723,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw_0", vec![0u8; KiB!(1024)]);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -6953,8 +6751,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"durable_boot", [0x00u8; KiB!(4)]);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.os = Some(Os::Fuchsia);
         gbl_ops.disable_boot_control(Error::Unsupported);
         let listener: SharedTestListener = Default::default();
@@ -7025,8 +6822,7 @@ pub(crate) mod test {
     fn test_run_gbl_fastboot_set_active_fuchsia_abr_invalid_slot() {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"durable_boot", [0x00u8; KiB!(4)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.os = Some(Os::Fuchsia);
         gbl_ops.disable_boot_control(Error::Unsupported);
 
@@ -7054,9 +6850,8 @@ pub(crate) mod test {
         storage: &'a FakeGblOpsStorage,
         boot_control_err: Error,
     ) -> FakeGblOps<'a, 'a> {
-        let mut gbl_ops = FakeGblOps::new(storage);
+        let mut gbl_ops = FakeGblOps::new(storage).unlocked();
         gbl_ops.os = Some(Os::Fuchsia);
-        gbl_ops.avb_device_status.is_unlocked = true;
         gbl_ops.disable_boot_control(boot_control_err);
         gbl_ops
     }
@@ -7074,17 +6869,11 @@ pub(crate) mod test {
 
     #[cfg(feature = "fuchsia")]
     fn collect_getvar_all<'a>(gbl_ops: &mut impl GblOps<'a>) -> Vec<String> {
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
         let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+            data: GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
         );
         let mut logger = TestVarSender(vec![]);
         block_on(gbl_fb.get_var_all(&mut logger)).unwrap();
@@ -7322,9 +7111,8 @@ pub(crate) mod test {
         // Present `durable_boot` with default A/B/R metadata (slot `a` active, 7 tries) alongside
         // a Boot Control protocol reporting slot `b` active and successful.
         let storage = fuchsia_abr_test_storage(Some(c"durable_boot"));
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.os = Some(Os::Fuchsia);
-        gbl_ops.avb_device_status.is_unlocked = true;
         gbl_ops.slot_infos = vec![Ok(slot('a')), Ok(slot_successful('b'))];
         gbl_ops.current_slot = Some(Ok(1));
 
@@ -7353,9 +7141,8 @@ pub(crate) mod test {
     fn test_run_gbl_fastboot_set_active_android() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.os = Some(Os::Android);
-        gbl_ops.avb_device_status.is_unlocked = true;
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -7384,8 +7171,7 @@ pub(crate) mod test {
     fn test_run_gbl_fastboot_set_active_multichar_slot() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
         listener.add_transport_input(b"set_active:ab");
@@ -7717,8 +7503,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"fuchsia-fvm", [0x00u8; KiB!(4)]);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.os = Some(Os::Fuchsia);
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
@@ -7750,8 +7535,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw", vec![0u8; sparse_raw.len() - 1]);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
         listener.add_transport_input(b"oem gbl-enable-async-task");
@@ -7800,9 +7584,8 @@ pub(crate) mod test {
         let vbmeta_img = read_test_data(format!("android/vbmeta_v2_{suffix}.img"));
         storage.add_raw_device(&vbmeta, vbmeta_img);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = default_test_gbl_ops(&storage);
+        let mut gbl_ops = default_test_gbl_ops(&storage).unlocked();
         gbl_ops.current_slot = Some(Ok(idx));
-        gbl_ops.avb_device_status.is_unlocked = true;
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -7873,8 +7656,7 @@ pub(crate) mod test {
             )))
         };
 
-        let mut gbl_ops = default_test_gbl_ops(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = default_test_gbl_ops(&storage).unlocked();
         gbl_ops.get_partition_buffer_handler = Some(&get_partition_buffer_handler);
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
         let listener: SharedTestListener = Default::default();
@@ -8165,8 +7947,7 @@ pub(crate) mod test {
     fn test_fastboot_flashing_lock_unlock() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(1)]); 1];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlocked_critical = true;
         gbl_ops.avb_device_status.is_unlockable = true;
         let fdr_counter = CounterCallback::new();
@@ -8263,8 +8044,7 @@ pub(crate) mod test {
     fn test_fastboot_flashing_critical_unchanged_fails() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(1)]); 1];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlocked_critical = true;
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
@@ -8291,9 +8071,8 @@ pub(crate) mod test {
     fn test_fastboot_flashing_unlock_critical_prohibited() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(1)]); 1];
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         // Device unlocked, critical locked, not unlockable.
-        gbl_ops.avb_device_status.is_unlocked = true;
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
         listener.add_transport_input(b"flashing unlock_critical");
@@ -8320,7 +8099,6 @@ pub(crate) mod test {
         const INITIAL_CONTENTS: [u8; KiB!(4)] = [0x11u8; KiB!(4)];
         // `RamBlockIo` simulates erase by flipping all bits, !0x11 (initial) = 0xEE.
         const ERASED_CONTENTS: [u8; KiB!(4)] = [0xEEu8; KiB!(4)];
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"userdata", INITIAL_CONTENTS);
         // It's not common for FDR partitions to be slotted, but if a device ever does want this
@@ -8345,11 +8123,11 @@ pub(crate) mod test {
                 ..Default::default()
             },
         ]));
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let resp: TestResponder = Default::default();
 
         // Unlock the device.
@@ -8395,10 +8173,10 @@ pub(crate) mod test {
     #[test]
     fn test_fastboot_flashing_lock_unlock_critical_no_fdr() {
         const INITIAL_CONTENTS: [u8; KiB!(4)] = [0x11u8; KiB!(4)];
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]);
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"userdata", INITIAL_CONTENTS);
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        // Device must be unlocked to change critical lock state.
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let fdr_counter = CounterCallback::new();
         let mut fdr_handler = fdr_counter.handler();
         gbl_ops.factory_data_reset_handler = Some(&mut fdr_handler);
@@ -8408,15 +8186,13 @@ pub(crate) mod test {
             fdr: Fdr::Yes,
             ..Default::default()
         }]));
-        // Device must be unlocked to change critical lock state.
-        gbl_ops.avb_device_status.is_unlocked = true;
         gbl_ops.avb_device_status.is_unlockable = true;
 
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &dl_buffers, boot_buffer);
+        gbl_fastboot!(
+            gbl_fb,
+            &mut gbl_ops,
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(128)]); 2]),
+        );
         let resp: TestResponder = Default::default();
 
         // Unlock critical.
@@ -8705,8 +8481,7 @@ pub(crate) mod test {
                 _ => Ok(CommandExecType::DefaultImpl),
             }
         };
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.fastboot_command_exec_handler = Some(&mut handler);
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
@@ -8819,8 +8594,7 @@ pub(crate) mod test {
                 _ => Ok(CommandExecType::DefaultImpl),
             }
         };
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.fastboot_command_exec_handler = Some(&mut handler);
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
@@ -8912,8 +8686,7 @@ pub(crate) mod test {
             };
 
         let buffers = vec![Some(vec![0u8; KiB!(32)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.fastboot_command_exec_handler = Some(&mut handler);
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
@@ -8984,8 +8757,7 @@ pub(crate) mod test {
         storage[0].get_blk_io().set_blocking(true);
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_2.bin"));
         let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -9233,8 +9005,7 @@ pub(crate) mod test {
     fn test_gbl_oem_add_cmdline_bootconfig() {
         let storage = FakeGblOpsStorage::default();
         let buffers = vec![Some(vec![0u8; KiB!(1)]); 1];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
         listener.add_transport_input(b"oem gbl-add-cmdline");
@@ -9339,8 +9110,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"raw", [0u8; KiB!(2)]);
         let buffers = vec![Some(vec![0u8; KiB!(2)]); 1];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let mut transport_out_err = |v: &[u8]| -> Result<(), fastboot::Error> {
             // The response is from "getvar:partition-size:raw"
             if v == b"OKAY0x800" {
@@ -9558,15 +9328,9 @@ pub(crate) mod test {
     fn test_gbl_stream_flash() {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
-        let buffers = vec![Some(vec![0u8; KiB!(2)]); 1].into();
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
 
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops, buffers: vec![Some(vec![0u8; KiB!(2)]); 1].into());
 
         let resp: TestResponder = Default::default();
         let img = &[0x55u8; KiB!(2)];
@@ -9617,15 +9381,9 @@ pub(crate) mod test {
     fn gbl_stream_fill_test_helper(fill_size: usize, offset: usize) {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
-        let buffers = vec![Some(vec![0u8; KiB!(2)]); 1].into();
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
 
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops, buffers: vec![Some(vec![0u8; KiB!(2)]); 1].into());
         let resp: TestResponder = Default::default();
 
         let expected_data = vec![0xF005500Fu32; fill_size / size_of::<u32>()];
@@ -9661,15 +9419,9 @@ pub(crate) mod test {
     fn gbl_stream_fill_error_test_helper(cmd: StreamCommand<&str>, err: GblFastbootError) {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
-        let buffers = vec![Some(vec![0u8; KiB!(2)]); 1].into();
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
 
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let boot_buffer = Default::default();
-        let mut gbl_fb =
-            GblFastboot::new(&mut gbl_ops, parts, Task::run, &tasks, &buffers, boot_buffer);
+        gbl_fastboot!(gbl_fb, &mut gbl_ops, buffers: vec![Some(vec![0u8; KiB!(2)]); 1].into());
 
         let resp: TestResponder = Default::default();
         assert_eq!(block_on(gbl_fb.stream(cmd, &resp)), Err(err));
@@ -9979,8 +9731,7 @@ pub(crate) mod test {
     fn test_snapshot_update_command() {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"misc", [0u8; KiB!(64)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         set_test_merge_status(&mut gbl_ops, MergeStatus::Snapshotted);
 
         check_fastboot_commands(
@@ -10056,8 +9807,7 @@ pub(crate) mod test {
             if let Some(sz) = misc_size {
                 storage.add_raw_device(c"misc", vec![0u8; sz]);
             }
-            let mut gbl_ops = FakeGblOps::new(&storage);
-            gbl_ops.avb_device_status.is_unlocked = true;
+            let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
 
             check_fastboot_commands(
                 &mut gbl_ops,
@@ -10081,8 +9831,7 @@ pub(crate) mod test {
             storage.add_raw_device(c"metadata", [0u8; KiB!(4)]);
             storage.add_raw_device(c"cache", [0u8; KiB!(4)]);
             storage.add_raw_device(c"boot_a", [0u8; KiB!(4)]);
-            let mut gbl_ops = FakeGblOps::new(&storage);
-            gbl_ops.avb_device_status.is_unlocked = true;
+            let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
             let fdr_counter = CounterCallback::new();
             let mut fdr_handler = fdr_counter.handler();
             gbl_ops.factory_data_reset_handler = Some(&mut fdr_handler);
@@ -10159,8 +9908,7 @@ pub(crate) mod test {
             let mut storage = FakeGblOpsStorage::default();
             storage.add_raw_device(c"misc", [0u8; KiB!(64)]);
             storage.add_raw_device(c"super", [0u8; KiB!(4)]);
-            let mut gbl_ops = FakeGblOps::new(&storage);
-            gbl_ops.avb_device_status.is_unlocked = true;
+            let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
 
             // 1. Failed flash/stream on super must not cancel an active merge; valid flash cancels.
             set_test_merge_status(&mut gbl_ops, status);
@@ -10239,8 +9987,7 @@ pub(crate) mod test {
         storage.add_raw_device(c"misc", [0u8; KiB!(64)]);
         storage.add_raw_device(c"userdata", USERDATA_INIT);
         storage.add_raw_device(c"metadata", METADATA_INIT);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlockable = true;
         let fdr_counter = CounterCallback::new();
         let mut fdr_handler = fdr_counter.handler();
@@ -10297,8 +10044,7 @@ pub(crate) mod test {
         storage.add_raw_device(c"misc", [0u8; KiB!(64)]);
         storage.add_raw_device(c"userdata", [0u8; KiB!(4)]);
         storage.add_raw_device(c"metadata", [0u8; KiB!(4)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.slot_count = Some(Ok(2));
         gbl_ops.slot_infos = vec![Ok(slot('a')), Ok(slot('b'))];
         gbl_ops.current_slot = Some(Ok(1));
@@ -10625,8 +10371,7 @@ pub(crate) mod test {
             storage.add_raw_device(c"userdata", [0u8; KiB!(4)]);
             storage.add_raw_device(c"metadata", [0u8; KiB!(4)]);
             storage.add_raw_device(c"super", [0u8; KiB!(4)]);
-            let mut gbl_ops = FakeGblOps::new(&storage);
-            gbl_ops.avb_device_status.is_unlocked = true;
+            let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
             gbl_ops.slot_count = Some(Ok(2));
             gbl_ops.slot_infos = vec![Ok(slot('a')), Ok(slot('b'))];
 
@@ -10674,8 +10419,7 @@ pub(crate) mod test {
         storage.add_raw_device(c"misc", [0u8; KiB!(64)]);
         storage.add_raw_device(c"userdata", [0u8; KiB!(4)]);
         storage.add_raw_device(c"super", [0u8; KiB!(4)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         set_test_merge_status(&mut gbl_ops, MergeStatus::None);
         check_fastboot_commands(
             &mut gbl_ops,
@@ -10695,8 +10439,7 @@ pub(crate) mod test {
         storage.add_raw_device(c"misc", [0u8; KiB!(64)]);
         storage.add_raw_device(c"userdata", [0u8; KiB!(4)]);
         storage.add_raw_device(c"super", [0u8; KiB!(4)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.avb_device_status.is_unlockable = true;
         gbl_ops.slot_count = Some(Ok(2));
         gbl_ops.slot_infos = vec![Ok(slot('a')), Ok(slot('b'))];
@@ -10736,8 +10479,7 @@ pub(crate) mod test {
         //    same GPT disk.
         {
             let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(64)]); 4]);
-            let mut gbl_ops = FakeGblOps::new(&storage);
-            gbl_ops.avb_device_status.is_unlocked = true;
+            let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
             set_test_merge_status(&mut gbl_ops, MergeStatus::Snapshotted);
 
             let tasks = vec![].into();
@@ -10805,8 +10547,7 @@ pub(crate) mod test {
 
         // 2. Full `run_gbl_fastboot_stack::<2>` under 2-task scratch buffer exhaustion and async
         //    `erase:misc` / `flash:misc` pipelining.
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         set_test_merge_status(&mut gbl_ops, MergeStatus::Snapshotted);
 
         let mut snap_msg = MiscVirtualAbMessage::default();
@@ -10891,23 +10632,12 @@ pub(crate) mod test {
         storage.add_raw_device(c"misc", [0u8; KiB!(64)]);
         storage.add_raw_device(c"userdata", [0u8; KiB!(4)]);
         storage.add_raw_device(c"super", [0u8; KiB!(4)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         set_test_merge_status(&mut gbl_ops, MergeStatus::Merging);
         gbl_ops.os = Some(Os::Fuchsia);
-        gbl_ops.avb_device_status.is_unlocked = true;
 
         {
-            let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
-            let tasks = vec![].into();
-            let parts = gbl_ops.disks();
-            let mut gbl_fb = GblFastboot::new(
-                &mut gbl_ops,
-                parts,
-                Task::run,
-                &tasks,
-                &dl_buffers,
-                Default::default(),
-            );
+            gbl_fastboot!(gbl_fb, &mut gbl_ops);
             let mut logger = TestVarSender(vec![]);
             block_on(gbl_fb.get_var_all(&mut logger)).unwrap();
             assert!(
@@ -10946,8 +10676,7 @@ pub(crate) mod test {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"boot_a", [0u8; KiB!(4)]);
         let buffers = vec![Some(vec![0u8; KiB!(2)]); 1];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -10999,18 +10728,8 @@ pub(crate) mod test {
         storage.add_raw_device(c"boot_a", [0x77u8; KiB!(4)]);
         storage.add_raw_device(c"boot_b", [0u8; KiB!(4)]);
         let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(2)]); 1]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
-            &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            Default::default(),
-        );
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(gbl_fb, &mut gbl_ops, buffers: &dl_buffers);
         let resp: TestResponder = Default::default();
 
         set_download(&mut gbl_fb, &[0x11u8; 512]);
@@ -11028,18 +10747,11 @@ pub(crate) mod test {
         storage.add_raw_device(c"sparse", vec![0u8; sparse_raw.len()]);
         // Pre-fill the larger download buffer with non-zero bytes so trailing bytes past `sparse`
         // would corrupt parsing if not sliced to `&data[..sz]`.
-        let dl_buffers = Shared::from(vec![Some(vec![0xffu8; sparse.len() + KiB!(8)]); 1]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            Default::default(),
+            buffers: Shared::from(vec![Some(vec![0xffu8; sparse.len() + KiB!(8)]); 1]),
         );
         let resp: TestResponder = Default::default();
 
@@ -11072,18 +10784,13 @@ pub(crate) mod test {
         storage.add_gpt_device(include_bytes!("../../../libstorage/test/gpt_test_1.bin"));
         storage[0].get_blk_io().set_blocking(true);
         let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(2)]); 2]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let async_task_state = Shared::from(AsyncTaskState::default());
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { async_task_state: Some(&async_task_state), ..Default::default() },
+            buffers: &dl_buffers,
+            data: GblFbData { async_task_state: Some(&async_task_state), ..Default::default() },
         );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
@@ -11138,8 +10845,7 @@ pub(crate) mod test {
                 Ok(CommandExecType::DefaultImpl)
             }
         };
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         gbl_ops.fastboot_command_exec_handler = Some(&mut handler);
 
         let orig = [0xaau8; KiB!(1)];
@@ -11197,18 +10903,11 @@ pub(crate) mod test {
     fn test_error_paths_flush_data_command_log() {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"boot_a", [0u8; KiB!(4)]);
-        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(2)]); 1]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            Default::default(),
+            buffers: Shared::from(vec![Some(vec![0u8; KiB!(2)]); 1]),
         );
         let resp: TestResponder = Default::default();
 
@@ -11261,22 +10960,16 @@ pub(crate) mod test {
     #[test]
     fn test_sync_write_slicing_stream_flash_budget_and_wait_drain() {
         let storage = make_two_part_storage();
-        let dl_buffers = Shared::from(vec![
-            Some(AlignedBuffer::new(MiB!(1), 512)),
-            Some(AlignedBuffer::new(MiB!(1), 512)),
-        ]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let async_task_state = Shared::from(AsyncTaskState::default());
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { async_task_state: Some(&async_task_state), ..Default::default() },
+            buffers: Shared::from(vec![
+                Some(AlignedBuffer::new(MiB!(1), 512)),
+                Some(AlignedBuffer::new(MiB!(1), 512)),
+            ]),
+            data: GblFbData { async_task_state: Some(&async_task_state), ..Default::default() },
         );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
@@ -11326,19 +11019,13 @@ pub(crate) mod test {
     #[test]
     fn test_sync_write_slicing_guard_drop_drains_remaining_write() {
         let storage = make_two_part_storage();
-        let dl_buffers = Shared::from(vec![Some(AlignedBuffer::new(MiB!(1), 512))]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let async_task_state = Shared::from(AsyncTaskState::default());
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { async_task_state: Some(&async_task_state), ..Default::default() },
+            buffers: Shared::from(vec![Some(AlignedBuffer::new(MiB!(1), 512))]),
+            data: GblFbData { async_task_state: Some(&async_task_state), ..Default::default() },
         );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
@@ -11370,19 +11057,13 @@ pub(crate) mod test {
     #[test]
     fn test_sync_write_slicing_fill_yields_and_slices_writes() {
         let storage = make_two_part_storage();
-        let dl_buffers = Shared::from(vec![Some(AlignedBuffer::new(MiB!(1), 512))]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let async_task_state = Shared::from(AsyncTaskState::default());
-        let tasks = vec![].into();
-        let parts = gbl_ops.disks();
-        let mut gbl_fb = GblFastboot::new(
+        gbl_fastboot!(
+            gbl_fb,
             &mut gbl_ops,
-            parts,
-            Task::run,
-            &tasks,
-            &dl_buffers,
-            GblFbData { async_task_state: Some(&async_task_state), ..Default::default() },
+            buffers: Shared::from(vec![Some(AlignedBuffer::new(MiB!(1), 512))]),
+            data: GblFbData { async_task_state: Some(&async_task_state), ..Default::default() },
         );
         let tasks = gbl_fb.tasks();
         let resp: TestResponder = Default::default();
@@ -11425,19 +11106,11 @@ pub(crate) mod test {
                 )
                 .unwrap(),
             );
-            let dl_buffers =
-                Shared::from(vec![Some(AlignedBuffer::new(sparse.len() + KiB!(8), 512))]);
-            let mut gbl_ops = FakeGblOps::new(&storage);
-            gbl_ops.avb_device_status.is_unlocked = true;
-            let tasks = vec![].into();
-            let parts = gbl_ops.disks();
-            let mut gbl_fb = GblFastboot::new(
+            let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
+            gbl_fastboot!(
+                gbl_fb,
                 &mut gbl_ops,
-                parts,
-                Task::run,
-                &tasks,
-                &dl_buffers,
-                Default::default(),
+                buffers: Shared::from(vec![Some(AlignedBuffer::new(sparse.len() + KiB!(8), 512))]),
             );
             let resp: TestResponder = Default::default();
             let part = storage[0].partition_io(None).unwrap();
@@ -11472,8 +11145,7 @@ pub(crate) mod test {
                 Some(AlignedBuffer::new(MiB!(1), 512)),
                 Some(AlignedBuffer::new(MiB!(1), 512)),
             ];
-            let mut gbl_ops = FakeGblOps::new(&storage);
-            gbl_ops.avb_device_status.is_unlocked = true;
+            let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
             let listener: SharedTestListener = Default::default();
 
             let enqueue_cmd = |cmd: &[u8]| {
@@ -11570,8 +11242,7 @@ pub(crate) mod test {
                 Some(AlignedBuffer::new(MiB!(1), 512)),
                 Some(AlignedBuffer::new(MiB!(1), 512)),
             ];
-            let mut gbl_ops = FakeGblOps::new(&storage);
-            gbl_ops.avb_device_status.is_unlocked = true;
+            let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
             let listener: SharedTestListener = Default::default();
 
             let flash_payload = vec![0x55u8; MiB!(1)];
@@ -11643,8 +11314,7 @@ pub(crate) mod test {
         );
         let buffers =
             vec![Some(AlignedBuffer::new(MiB!(1), 512)), Some(AlignedBuffer::new(MiB!(1), 512))];
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let sliced_tcp: SharedTestListener = Default::default();
         let unsliced_transport: SharedTestListener = Default::default();
 
@@ -11882,8 +11552,7 @@ pub(crate) mod test {
     #[test]
     fn test_fastboot_gsi_locked_dsu_unlocked_device() {
         let storage = make_gsi_test_storage();
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
 
         let mut gsi = MiscGsiMessage::default();
         gsi.set_status(MiscGsiStatus::BootSuccess);
@@ -11943,9 +11612,8 @@ pub(crate) mod test {
         let storage =
             make_blocking_android_gpt_storage(&[("part_fill", KiB!(16)), ("part_flash", KiB!(16))]);
 
-        let mut gbl_ops = default_test_gbl_ops(&storage);
+        let mut gbl_ops = default_test_gbl_ops(&storage).unlocked();
         gbl_ops.current_slot = Some(Ok(0));
-        gbl_ops.avb_device_status.is_unlocked = true;
 
         let async_task_state = Shared::from(AsyncTaskState::default());
         let mut result = GblFastbootResult::default();
@@ -12038,9 +11706,8 @@ pub(crate) mod test {
     ) -> (FakeGblOpsStorage, SharedTestListener<'static>, GblFastbootResult) {
         let storage = make_blocking_android_gpt_storage(extra_partitions);
         let mut download = AlignedBuffer::new(MiB!(4), KiB!(4));
-        let mut gbl_ops = default_test_gbl_ops(&storage);
+        let mut gbl_ops = default_test_gbl_ops(&storage).unlocked();
         gbl_ops.current_slot = Some(Ok(0));
-        gbl_ops.avb_device_status.is_unlocked = true;
         let (listener, result) =
             run_fastboot_with_buffers_session(&mut gbl_ops, &mut download, boot_buffer, inputs);
         drop(gbl_ops);
@@ -12061,8 +11728,7 @@ pub(crate) mod test {
             )
             .unwrap(),
         );
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let (async_task_state, mut result) =
             (Shared::from(AsyncTaskState::default()), GblFastbootResult::default());
         let mut download = AlignedBuffer::new(MiB!(24), KiB!(4));
@@ -12159,8 +11825,7 @@ pub(crate) mod test {
         // `max-download-size == 0x800000`, and `stream-fill` falls back cleanly to the pool.
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"part", vec![0u8; KiB!(16)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
         let mut download = AlignedBuffer::new(MiB!(16), KiB!(4));
         let mut whelk_payload = vec![0x33u8; KiB!(8)];
         whelk_payload[..5].copy_from_slice(b"whelk");
@@ -12294,8 +11959,7 @@ pub(crate) mod test {
 
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"part", vec![0u8; KiB!(16)]);
-        let mut gbl_ops = FakeGblOps::new(&storage);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&storage).unlocked();
 
         for fill_val in [0x11223344u32, 0x55667788u32] {
             let fill_cmd = format!("stream-fill:part:0x0:0x4000:{fill_val:#x}");
