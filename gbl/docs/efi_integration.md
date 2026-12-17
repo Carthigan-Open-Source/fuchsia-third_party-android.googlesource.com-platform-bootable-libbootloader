@@ -137,6 +137,15 @@ Dynamic memory allocation can be minimized, but not completely eliminated, by
 providing preallocated image buffers via the
 [GBL Boot Memory Protocol](./gbl_efi_boot_memory_protocol.md).
 
+### MemoryAttributeProtocol
+
+- [`EFI_MEMORY_ATTRIBUTE_PROTOCOL`][efi_memory_attribute_protocol]
+- optional: configures page-level memory permissions (`RO` / `XP`)
+
+If provided, GBL uses this protocol to update memory access and execution
+permissions on loaded image buffers before jumping into them on platforms that
+enforce strict memory protection.
+
 ### ResetSystem Runtime Service
 
 - [`EFI_RUNTIME_SERVICES.ResetSystem()`][efi_reset_system]
@@ -472,5 +481,7 @@ If this variable is defined, boot as Fuchsia OS.
   https://source.android.com/docs/core/architecture/api-flags
 [efi_load_file2_protocol]:
   https://uefi.org/specs/UEFI/2.11/13_Protocols_Media_Access.html#efi-load-file-2-protocol
+[efi_memory_attribute_protocol]:
+  https://uefi.org/specs/UEFI/2.11/37_Secure_Technologies.html#efi-memory-attribute-protocol
 [linux_efi_initrd_media_guid]:
   https://www.kernel.org/doc/html/v6.6/arch/x86/boot.html
