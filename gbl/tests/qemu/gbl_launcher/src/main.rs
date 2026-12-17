@@ -100,10 +100,7 @@ pub unsafe extern "C" fn efi_main(image_handle: EfiHandle, systab_ptr: *mut EfiS
     efi_println!(entry, "Loaded GBL with {} bytes", gbl_read_size);
 
     efi_println!(entry, "Loading GBL...");
-    // SAFETY:
-    // `gbl_buffer` contains a valid PE image.
-    let loaded_gbl =
-        unsafe { entry.system_table().boot_services().load_image(&gbl_buffer).unwrap() };
+    let loaded_gbl = entry.system_table().boot_services().load_image(&gbl_buffer).unwrap();
     let range = loaded_gbl.loaded_range();
     efi_println!(entry, "GBL loaded at {:#x}:{:#x}", range.start, range.end);
 
@@ -117,7 +114,9 @@ pub unsafe extern "C" fn efi_main(image_handle: EfiHandle, systab_ptr: *mut EfiS
 
     let start_gbl = || {
         efi_println!(entry, "Starting GBL..");
-        loaded_gbl.start().unwrap();
+        // SAFETY: `gbl.bin` is a valid GBL EFI application provided by the QEMU test harness; if
+        // `start()` returns, this launcher aborts immediately via `unreachable!()`.
+        unsafe { loaded_gbl.start() }.unwrap();
         unreachable!()
     };
 

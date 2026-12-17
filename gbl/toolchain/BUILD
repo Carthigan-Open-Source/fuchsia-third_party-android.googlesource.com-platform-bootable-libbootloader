@@ -19,6 +19,7 @@ load(
     "@gbl_llvm_prebuilts//:info.bzl",
     "GBL_CPP_CONFIG_INC",
     "GBL_EFI_SYSROOT",
+    "LINUX_SYSROOT",
     "LINUX_SYSROOT_INCLUDES",
     "LINUX_SYSROOT_LIB_DIR",
     "LINUX_X86_MUSL_CPP_CONFIG",
@@ -417,6 +418,11 @@ gbl_clang_cc_toolchain(
     builtin_includes = [LINUX_X86_MUSL_CPP_CONFIG] + builtin_includes_common + [LINUX_SYSROOT_INCLUDES],
     cc_flags = cc_flags_common + [
         "-D_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE",
+        # Headers already come from `builtin_includes` (`-nostdinc`), but for a linux-gnu target
+        # the clang driver still looks for a host GCC installation, e.g. in `/usr/lib/gcc` or
+        # next to libclang for bindgen. Restrict the search to the prebuilt sysroot, which has
+        # none, so host GCC packages can't affect the build.
+        "--gcc-toolchain=" + LINUX_SYSROOT,
     ],
     ld_flags = [
         "-stdlib=libc++",

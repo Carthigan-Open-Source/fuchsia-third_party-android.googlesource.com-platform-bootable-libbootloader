@@ -1045,11 +1045,7 @@ impl<'a> BootServices<'a> {
     ///
     /// On success, [`LoadedEfiImage`] is returned which represents the loaded image.
     /// The image can be started by calling [`LoadedEfiImage::start`].
-    ///
-    /// # Safety
-    ///
-    /// Caller must guarantee that `src` is a valid EFI application
-    pub unsafe fn load_image(&self, src: &[u8]) -> Result<LoadedEfiImage<'a>> {
+    pub fn load_image(&self, src: &[u8]) -> Result<LoadedEfiImage<'a>> {
         let mut image_handle: EfiHandle = null_mut();
 
         // NOTE: UEFI spec defines the "source" buffer as a non-const pointer, which
@@ -1089,15 +1085,25 @@ impl<'a> BootServices<'a> {
 /// A loaded EFI image.
 pub struct LoadedEfiImage<'a> {
     efi_entry: &'a EfiEntry,
-    /// Handle of the loaded EFI image.
-    pub image_handle: EfiHandle,
+    image_handle: EfiHandle,
     /// `LoadedImageProtocol` for the loaded image.
     pub protocol: Protocol<'a, LoadedImageProtocol>,
 }
 
 impl LoadedEfiImage<'_> {
+    /// Returns the handle of the loaded EFI image.
+    pub fn image_handle(&self) -> EfiHandle {
+        self.image_handle
+    }
+
     /// Starts the loaded EFI application.
-    pub fn start(self) -> Result<()> {
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the loaded image is a valid EFI application safe to execute in
+    /// the current UEFI address space, and will not violate Rust's memory safety or aliasing
+    /// invariants if it returns.
+    pub unsafe fn start(self) -> Result<()> {
         let mut exit_data_size: usize = 0;
         let bs = self.efi_entry.system_table().boot_services().boot_services;
         // SAFETY:

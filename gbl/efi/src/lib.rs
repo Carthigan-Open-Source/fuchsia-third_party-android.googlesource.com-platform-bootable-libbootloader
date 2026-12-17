@@ -143,7 +143,14 @@ pub fn app_main(entry: EfiEntry) -> Result<Infallible> {
                 .with_metrics(time, metrics);
             let (ramdisk, fdt, kernel, remains) = android_boot::efi_android_load(&mut ops, load)?;
             drop(disks);
-            android_boot::efi_android_boot(entry, kernel, ramdisk, fdt, remains)
+            // SAFETY:
+            // * `kernel`, `ramdisk`, and `fdt` were returned by `efi_android_load`
+            //   (`android_main`), so they either passed `libavb` verification or the device is
+            //   unlocked and the platform/user explicitly permits booting unverified images.
+            // * On `x86_64`, the target platform provides usable memory at `0x9_0000` (boot
+            //   params/cmdline) and `0x10_0000` (bzImage relocation target) per the Linux x86 boot
+            //   protocol.
+            unsafe { android_boot::efi_android_boot(entry, kernel, ramdisk, fdt, remains) }
         }
     }
 }

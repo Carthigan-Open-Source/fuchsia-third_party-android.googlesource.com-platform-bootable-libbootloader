@@ -85,11 +85,13 @@ GBL_CPP_CONFIG_INC = "{}"
         gbl_cpp_config_inc,
     )
 
-    # Linux sysroot headers and musl dynamic library path
+    # Linux sysroot, its headers and musl dynamic library path
     info_bzl_content += """
+LINUX_SYSROOT = "{}"
 LINUX_SYSROOT_INCLUDES = "{}"
 LINUX_SYSROOT_LIB_DIR = "{}"
 """.format(
+        _abs_path(repo_ctx, "linux_sysroot"),
         _abs_path(repo_ctx, "linux_sysroot/include"),
         _dir_of(repo_ctx, _abs_path(repo_ctx, "linux_sysroot/lib/libc_musl.so")),
     )

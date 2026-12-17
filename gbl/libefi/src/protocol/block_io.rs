@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Rust wrapper for `EFI_BLOCK_IO_PROTOCOL`.
-use crate::protocol::{MaybeVersioned, Revision};
+use crate::protocol::{ClientInfo, MaybeVersioned, Revision};
 use efi_types::{
     defs::{EfiBlockIoProtocol, EFI_BLOCK_IO_PROTOCOL_REVISION},
     protocol::Client,
@@ -27,6 +27,8 @@ impl MaybeVersioned for EfiBlockIoProtocol {
         Some(self.revision.into())
     }
 }
+
+impl ClientInfo for EfiBlockIoProtocol {}
 
 /// Use the [Client] implementation for `BLOCK_IO_PROTOCOL`.
 pub type BlockIoProtocol = Client<EfiBlockIoProtocol>;
