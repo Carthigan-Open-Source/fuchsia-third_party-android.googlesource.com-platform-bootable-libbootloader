@@ -32,9 +32,19 @@ pub fn efi_android_load<'a>(
     android_main(ops, load, |fb| efi_gbl_fastboot_entry(entry, fb, false))
 }
 
-/// Boots loaded android images.
+/// Boots loaded Android images.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// * `kernel` contains a valid Linux kernel image for the target architecture (e.g., verified via
+///   `libavb` or explicitly accepted on an unlocked device) that is safe to execute.
+/// * `ramdisk` and `fdt` contain valid initrd and flattened device tree blobs matching `kernel`.
+/// * On `x86_64`, physical memory at `0x9_0000` (boot parameters and command line) and
+///   `0x10_0000` (protected-mode kernel relocation target) is valid, available RAM large enough
+///   for `kernel.raw()`.
 #[cfg_attr(feature = "efi_boot_stub", allow(unused_variables))]
-pub fn efi_android_boot(
+pub unsafe fn efi_android_boot(
     entry: EfiEntry,
     kernel: LoadedKernel<'static>,
     ramdisk: &'static [u8],
@@ -64,7 +74,9 @@ pub fn efi_android_boot(
         let _ = efi::exit_boot_services(entry, remains)?;
         // Pass the full reserved region (`..reserved_size`) so `jump_linux_el2_or_lower` flushes
         // data caches by VA across trailing `.bss`/scratch pages before disabling MMU/D-cache.
-        // SAFETY: We currently target at Cuttlefish emulator where images are provided valid.
+        // SAFETY: By this function's `# Safety` contract, `kernel` contains a valid Linux kernel
+        // image (with `kernel.reserved()` spanning the image and its reserved memory region), and
+        // `ramdisk` and `fdt` are valid matching boot payloads.
         unsafe { boot::aarch64::jump_linux_el2_or_lower(kernel.reserved(), ramdisk, fdt) };
     }
 
@@ -129,7 +141,10 @@ pub fn efi_android_boot(
         };
         let bootargs = fdt.get_property("chosen", PROP_BOOTARGS)?;
         let efi_mmap = efi::exit_boot_services(entry, mmap_buffer)?;
-        // SAFETY: We currently target at Cuttlefish emulator where images are provided valid.
+        // SAFETY: By this function's `# Safety` contract, `kernel.raw()` contains a valid Linux
+        // bzImage, `ramdisk` is a valid matching initrd, physical memory at `low_mem_addr`
+        // (`0x9_0000`) is valid, and physical memory at `0x10_0000` is valid and large enough to
+        // relocate `kernel.raw()`.
         Ok(unsafe {
             boot::x86::boot_linux_bzimage(
                 kernel.raw(),
@@ -196,7 +211,8 @@ pub fn efi_android_boot(
             .get_boot_hartid()?;
         efi_println!(entry, "riscv boot_hart_id: {}", boot_hart_id);
         let _ = efi::exit_boot_services(entry, remains)?;
-        // SAFETY: We currently target at Cuttlefish emulator where images are provided valid.
+        // SAFETY: By this function's `# Safety` contract, `kernel.raw()` contains a valid Linux
+        // kernel image and `fdt` is a valid matching device tree blob.
         unsafe { boot::riscv64::jump_linux(kernel.raw(), boot_hart_id, fdt) };
     }
 
@@ -216,8 +232,7 @@ pub fn efi_android_boot(
 
         let bs = entry.system_table().boot_services();
 
-        // SAFETY: `kernel` points to valid PE/COFF kernel image bytes.
-        let mut loaded_image = unsafe { bs.load_image(kernel.raw())? };
+        let mut loaded_image = bs.load_image(kernel.raw())?;
 
         // Convert FDT bootargs to UTF-16 and install into LoadOptions.
         let options: arrayvec::ArrayVec<u16, COMMAND_LINE_SIZE> =
@@ -258,8 +273,9 @@ pub fn efi_android_boot(
             // virtual KASLR which is controlled via kaslr-seed FDT node).
             // TODO: Do we really want this? Do we want the firmware to handle KASLR or rely on the
             // kernel to relocate itself?
+            let mut image_handle = loaded_image.image_handle();
             bs.install_null_protocol_interface(
-                &mut loaded_image.image_handle,
+                &mut image_handle,
                 &efi::LINUX_EFI_LOADED_IMAGE_FIXED_GUID,
             )?;
         }
@@ -297,7 +313,9 @@ pub fn efi_android_boot(
         }
 
         efi_println!(entry, "Starting kernel EFI boot stub");
-        let res = loaded_image.start();
+        // SAFETY: By this function's `# Safety` contract, `kernel` is a valid Linux kernel image
+        // safe to execute; if `start()` returns, this function panics immediately.
+        let res = unsafe { loaded_image.start() };
         panic!("Failed to start kernel boot stub or kernel boot stub returned with error: {res:?}");
     }
 }
