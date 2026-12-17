@@ -25,6 +25,7 @@ test_suite(
         # data.
         "@gbl//libefi_types:libefi_types_doc_test",
         "@gbl//libstorage:libstorage_doc_test",
+        "@gbl//licensing:frozen_license_smoke_test",
         "@gbl//signtool:gblsigntool_test",
     ],
 )

@@ -383,12 +383,14 @@ filegroup(
 merged_license(
     name = "aarch64_prod_merged_license",
     out = "LICENSE_aarch64_prod",
+    summary_out = "LICENSE_aarch64_prod.summary.json",
     deps = [":aarch64_prod"],
 )
 
 merged_license(
     name = "x86_64_prod_merged_license",
     out = "LICENSE_x86_64_prod",
+    summary_out = "LICENSE_x86_64_prod.summary.json",
     deps = [":x86_64_prod"],
 )
 
