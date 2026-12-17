@@ -619,7 +619,6 @@ pub(crate) fn get_boot_slot<'a>(ops: &mut impl GblOps<'a>) -> Result<Option<Slot
 }
 
 /// Contains loaded, verified and fixed-up images.
-#[derive(Copy, Clone)]
 pub(crate) struct LoadedImages<'a> {
     pub(crate) ramdisk: &'a [u8],
     pub(crate) fdt: &'a [u8],
@@ -876,6 +875,8 @@ pub(crate) mod tests {
     };
     use bootparams::bootconfig::{extract_bootconfig, BootConfigBuilder, BOOTCONFIG_TRAILER_SIZE};
     use cfg_if::cfg_if;
+    #[cfg(not(feature = "gbl_dev"))]
+    use core::assert_matches;
     use fastboot_test_utils::{make_expected_transport_out, SharedTestListener};
     use fdt::std_props;
     use libbuild_number::{BUILD_BRANCH, BUILD_NUMBER, BUILD_REVISION, VERSION};
@@ -3334,7 +3335,7 @@ pub(crate) mod tests {
             if #[cfg(feature = "gbl_dev")] {
                 assert!(r.is_ok());
             } else {
-                assert_eq!(r, Err(Error::NotFound.into()));
+                assert_matches!(r, Err(IntegrationError::UnificationError(Error::NotFound)));
             }
         }
     }

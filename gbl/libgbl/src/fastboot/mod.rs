@@ -1914,11 +1914,11 @@ where
     }
 
     /// Helper for processing Self::load_result and emitting error messages.
-    fn get_load_result(&self) -> CommandResult<LoadedImages<'b>> {
+    fn get_load_result(&self) -> CommandResult<&LoadedImages<'b>> {
         match self.data.load_result {
             None => Err("Images not loaded. Run \"oem gbl-pause-fastboot-after-load\"".into()),
             Some(Err(e)) => Err(GblFastbootError::LoadFailed(e.clone())),
-            Some(Ok(v)) => Ok(v),
+            Some(Ok(ref v)) => Ok(v),
         }
     }
 

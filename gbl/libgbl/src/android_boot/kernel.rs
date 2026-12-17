@@ -25,29 +25,28 @@ const MISSED_PAGE_SIZE_ERROR_MSG: &str = "Cannot boot kernel: page_size is unspe
 
 /// Loaded kernel buffer spanning the full reserved memory region (`..reserved_size`, i.e. raw
 /// decompressed payload plus trailing reserved space).
-#[derive(Copy, Clone)]
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[cfg_attr(test, derive(Debug))]
 pub struct LoadedKernel<'a> {
-    buffer: &'a [u8],
+    buffer: &'a mut [u8],
     attrs: KernelAttributes,
 }
 
 impl<'a> LoadedKernel<'a> {
     /// Parses kernel attributes from `buffer[..raw_size]`, validates `reserved_size`, and wraps
     /// the kernel buffer spanning `..attrs.reserved_size`.
-    pub(crate) fn new(buffer: &'a [u8], raw_size: usize) -> Result<Self, Error> {
+    pub(crate) fn new(buffer: &'a mut [u8], raw_size: usize) -> Result<Self, Error> {
         let raw = buffer.get(..raw_size).ok_or(Error::BufferTooSmall(Some(raw_size)))?;
         Self::from_attrs(buffer, parse_kernel_attributes(raw)?)
     }
 
     /// Validates `buffer` spans `attrs.reserved_size` and wraps the kernel region.
-    fn from_attrs(buffer: &'a [u8], attrs: KernelAttributes) -> Result<Self, Error> {
+    fn from_attrs(buffer: &'a mut [u8], attrs: KernelAttributes) -> Result<Self, Error> {
         debug_assert!(
             attrs.reserved_size >= attrs.raw_size,
             "LoadedKernel::raw() (`..raw_size`) would slice out of bounds",
         );
         let buffer = buffer
-            .get(..attrs.reserved_size)
+            .get_mut(..attrs.reserved_size)
             .ok_or(Error::BufferTooSmall(Some(attrs.reserved_size)))?;
         Ok(Self { buffer, attrs })
     }
@@ -65,12 +64,18 @@ impl<'a> LoadedKernel<'a> {
     }
 
     /// Returns the raw decompressed kernel image bytes (`..raw_size`).
-    pub fn raw(&self) -> &'a [u8] {
+    pub fn raw(&self) -> &[u8] {
         &self.buffer[..self.attrs.raw_size]
     }
 
     /// Returns the full reserved kernel memory region (`..reserved_size`).
-    pub fn reserved(&self) -> &'a [u8] {
+    pub fn reserved(&self) -> &[u8] {
+        self.buffer
+    }
+
+    /// Consumes the [`LoadedKernel`] and returns the full reserved mutable kernel memory region
+    /// (`..reserved_size`).
+    pub fn into_reserved(self) -> &'a mut [u8] {
         self.buffer
     }
 
@@ -128,12 +133,13 @@ fn parse_kernel_attributes(kernel: &[u8]) -> Result<KernelAttributes, Error> {
 mod tests {
     use super::*;
     use crate::{constants::PAGE_SIZE, tests::read_test_data};
+    use core::assert_matches;
 
     #[test]
     fn test_loaded_kernel_new_rejects_out_of_bounds_raw_size() {
-        let buf = [0u8; 8];
+        let mut buf = [0u8; 8];
 
-        assert_eq!(LoadedKernel::new(&buf, 9), Err(Error::BufferTooSmall(Some(9))));
+        assert_matches!(LoadedKernel::new(&mut buf, 9), Err(Error::BufferTooSmall(Some(9))));
     }
 
     #[test]
@@ -141,9 +147,9 @@ mod tests {
         let kernel = read_test_data("android/kernel_a.img");
         let mut load = vec![0u8; kernel.len() - 1];
 
-        assert_eq!(
+        assert_matches!(
             LoadedKernel::load(&kernel, &mut load),
-            Err(Error::BufferTooSmall(Some(kernel.len())))
+            Err(Error::BufferTooSmall(Some(n))) if n == kernel.len(),
         );
     }
 
@@ -168,21 +174,25 @@ mod tests {
 
     #[test]
     fn test_loaded_kernel_from_attrs_trims_to_reserved_size() {
-        let buf = [1u8, 2, 3, 4, 0, 0, 0, 0, 0xaa, 0xaa];
+        let expected = [1u8, 2, 3, 4, 0, 0, 0, 0];
+        let mut buf = [1u8, 2, 3, 4, 0, 0, 0, 0, 0xaa, 0xaa];
         let attrs = KernelAttributes { raw_size: 4, reserved_size: 8, page_size: PAGE_SIZE };
 
-        let loaded = LoadedKernel::from_attrs(&buf, attrs).unwrap();
+        let loaded = LoadedKernel::from_attrs(&mut buf, attrs).unwrap();
 
-        assert_eq!(loaded.raw(), &buf[..4]);
-        assert_eq!(loaded.reserved(), &buf[..8]);
+        assert_eq!(loaded.raw(), &expected[..4]);
+        assert_eq!(loaded.reserved(), &expected[..8]);
         assert_eq!(*loaded.attributes(), attrs);
     }
 
     #[test]
     fn test_loaded_kernel_from_attrs_buffer_too_small() {
-        let buf = [0u8; 7];
+        let mut buf = [0u8; 7];
         let attrs = KernelAttributes { raw_size: 4, reserved_size: 8, page_size: PAGE_SIZE };
 
-        assert_eq!(LoadedKernel::from_attrs(&buf, attrs), Err(Error::BufferTooSmall(Some(8))));
+        assert_matches!(
+            LoadedKernel::from_attrs(&mut buf, attrs),
+            Err(Error::BufferTooSmall(Some(8))),
+        );
     }
 }
