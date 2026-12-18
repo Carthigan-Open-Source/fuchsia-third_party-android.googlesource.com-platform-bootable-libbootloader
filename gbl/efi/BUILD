@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@gbl//licensing:licenses.bzl", "merged_license")
+load("@gbl//licensing:licenses.bzl", "frozen_license_test", "merged_license")
 load("@gbl//toolchain:gbl_toolchain.bzl", "build_with_platform", "dev_test", "extract_pdb_file", "rename_output")
 load("@gbl//toolchain:gbl_workspace_util.bzl", "ANDROID_RUST_LINTS")
 load("@gbl_config//:variables.bzl", "IMG_ARCHIVE_TAG")
@@ -392,6 +392,29 @@ merged_license(
     out = "LICENSE_x86_64_prod",
     summary_out = "LICENSE_x86_64_prod.summary.json",
     deps = [":x86_64_prod"],
+)
+
+# Guardrail enforcing that gbl-android17 does not silently change prod
+# third-party dependencies or merged license text after branch fork, which
+# would make platform/bootable/prebuilts/licenses/17/ stale.
+frozen_license_test(
+    name = "frozen_aarch64_prod_license_test",
+    actual = ":LICENSE_aarch64_prod.summary.json",
+    expected = "frozen_aarch64_prod_license.json",
+)
+
+frozen_license_test(
+    name = "frozen_x86_64_prod_license_test",
+    actual = ":LICENSE_x86_64_prod.summary.json",
+    expected = "frozen_x86_64_prod_license.json",
+)
+
+test_suite(
+    name = "frozen_prod_licenses_test",
+    tests = [
+        ":frozen_aarch64_prod_license_test",
+        ":frozen_x86_64_prod_license_test",
+    ],
 )
 
 pkg_zip(

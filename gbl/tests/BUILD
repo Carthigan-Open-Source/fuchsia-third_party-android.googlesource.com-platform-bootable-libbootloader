@@ -20,6 +20,7 @@ test_suite(
     tests = [
         ":build_and_run_tests",
         ":build_and_run_qemu_tests",
+        "@gbl//efi:frozen_prod_licenses_test",
         # Doc tests does not work for `build_and_run_tests` because it accesses
         # `../rules_rust/util/process_wrapper` and its path can't be correctly provided as test
         # data.

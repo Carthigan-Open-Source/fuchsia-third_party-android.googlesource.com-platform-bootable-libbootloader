@@ -1,0 +1,27 @@
+{
+  "sha256": "63c3c8b15fc4b8da65e47dc52aa46a452792d42f0fb28600b050aad313d6319a",
+  "third_party_packages": [
+    "arrayvec",
+    "base64",
+    "bitflags",
+    "boringssl",
+    "bytes",
+    "cfg_if",
+    "ciborium_io",
+    "ciborium_ll",
+    "crc32fast",
+    "flagset",
+    "half",
+    "libavb",
+    "libfdt",
+    "libufdt",
+    "lz4_flex",
+    "open-dice",
+    "spin",
+    "static_assertions",
+    "uuid",
+    "zerocopy",
+    "zeroize",
+    "zune_inflate"
+  ]
+}

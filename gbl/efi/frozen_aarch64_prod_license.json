@@ -1,0 +1,28 @@
+{
+  "sha256": "e4fa9d312670943b84bd13ddc1ebf3bb8a75bb7b0a8d61bdfa54dc6863e99429",
+  "third_party_packages": [
+    "ARM Trusted Firmware",
+    "arrayvec",
+    "base64",
+    "bitflags",
+    "boringssl",
+    "bytes",
+    "cfg_if",
+    "ciborium_io",
+    "ciborium_ll",
+    "crc32fast",
+    "flagset",
+    "half",
+    "libavb",
+    "libfdt",
+    "libufdt",
+    "lz4_flex",
+    "open-dice",
+    "spin",
+    "static_assertions",
+    "uuid",
+    "zerocopy",
+    "zeroize",
+    "zune_inflate"
+  ]
+}
