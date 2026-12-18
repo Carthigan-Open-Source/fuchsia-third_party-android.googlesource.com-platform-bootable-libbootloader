@@ -826,7 +826,6 @@ pub(crate) mod tests {
             KASLR_SEED_PROP, KASLR_SEED_SIZE_BYTES, RNG_SEED_PROP, RNG_SEED_SIZE_BYTES,
         },
         constants::{KiB, MiB, FDT_ALIGNMENT, KERNEL_ALIGNMENT, PAGE_SIZE},
-        fastboot::test::{make_expected_transport_out, SharedTestListener},
         gbl_avb::{
             state::{BootStateColor, KeyValidationStatus},
             AvbPartition, AvbProperty, Critical, Fdr, PartitionName, SpecializedPartition,
@@ -846,6 +845,7 @@ pub(crate) mod tests {
     };
     use bootparams::bootconfig::{extract_bootconfig, BootConfigBuilder, BOOTCONFIG_TRAILER_SIZE};
     use cfg_if::cfg_if;
+    use fastboot_test_utils::{make_expected_transport_out, SharedTestListener};
     use fdt::std_props;
     use libbuild_number::{BUILD_BRANCH, BUILD_NUMBER, BUILD_REVISION, VERSION};
     use libtestutils::AlignedBuffer;

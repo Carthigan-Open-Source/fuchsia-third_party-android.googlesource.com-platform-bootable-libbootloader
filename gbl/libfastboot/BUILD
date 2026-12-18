@@ -29,6 +29,23 @@ rust_library(
     ],
 )
 
+# Test fakes for downstream tests. `src/test_utils.rs` is also built into `libfastboot` under
+# `cfg(test)` for libfastboot's own tests.
+rust_library(
+    name = "test_utils",
+    testonly = True,
+    srcs = ["src/test_utils.rs"],
+    crate_features = ["standalone"],
+    crate_name = "fastboot_test_utils",
+    crate_root = "src/test_utils.rs",
+    edition = "2021",
+    deps = [
+        ":libfastboot",
+        "@gbl//libasync",
+        "@gbl//libutils",
+    ],
+)
+
 rust_test(
     name = "libfastboot_test",
     size = "small",

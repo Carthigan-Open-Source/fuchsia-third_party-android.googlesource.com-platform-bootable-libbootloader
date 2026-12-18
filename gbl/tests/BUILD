@@ -86,6 +86,7 @@ test_suite(
         "@gbl//libstorage:libstorage_test",
         "@gbl//libutils:libutils_doc_test",
         "@gbl//libutils:test",
+        "@gbl//licensing:frozen_license_smoke_test",
         "@gbl//signtool:gblsigntool_test",
     ],
 )

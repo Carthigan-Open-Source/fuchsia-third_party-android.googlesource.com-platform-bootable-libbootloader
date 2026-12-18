@@ -386,6 +386,7 @@ PROD_IMAGES = {
     merged_license(
         name = arch + "_prod_merged_license",
         out = "LICENSE_%s_prod" % arch,
+        summary_out = "LICENSE_%s_prod.summary.json" % arch,
         deps = [efi],
     )
     for arch, (efi, _) in PROD_IMAGES.items()

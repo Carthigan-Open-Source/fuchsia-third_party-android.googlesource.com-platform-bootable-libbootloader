@@ -80,6 +80,9 @@ use core::{
 };
 use libutils::{next_arg, FormattedBytes, FromHexStr};
 
+#[cfg(test)]
+pub mod test_utils;
+
 /// Error types for fastboot operations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -1142,46 +1145,6 @@ impl<'a, T: Transport> Uploader for &mut Responder<'a, T> {
     }
 }
 
-pub mod test_utils {
-    //! Test utilities to help users of this library write unit tests.
-
-    use crate::{Error, InfoSender, UploadBuilder, Uploader};
-    use core::fmt::Write;
-
-    /// A test implementation of `UploadBuilder` for unittesting
-    /// `FastbootImplementation::upload()`.
-    ///
-    /// The test uploader simply uploads to a user provided buffer.
-    pub struct TestUploadBuilder<'a>(pub &'a mut [u8]);
-
-    impl<'a> UploadBuilder for TestUploadBuilder<'a> {
-        async fn initiate_upload(self, _: u32) -> Result<impl Uploader, Error> {
-            Ok(TestUploader(0, self.0))
-        }
-    }
-
-    impl<'a> InfoSender for TestUploadBuilder<'a> {
-        async fn send_formatted_info<F: FnOnce(&mut dyn Write) -> core::fmt::Result>(
-            &mut self,
-            _: F,
-        ) -> Result<(), Error> {
-            // Not needed currently.
-            Ok(())
-        }
-    }
-
-    // (Bytes sent, upload buffer)
-    struct TestUploader<'a>(usize, &'a mut [u8]);
-
-    impl Uploader for TestUploader<'_> {
-        async fn upload(&mut self, data: &[u8]) -> Result<(), Error> {
-            self.1[self.0..][..data.len()].copy_from_slice(data);
-            self.0 = self.0.checked_add(data.len()).expect("Upload size overflows usize");
-            Ok(())
-        }
-    }
-}
-
 /// Converts a null-terminated command line string where arguments are separated by ':' into an
 /// iterator of individual argument as CStr.
 ///
@@ -1756,6 +1719,7 @@ pub async fn run(
 #[cfg(test)]
 mod test {
     use super::*;
+    use test_utils::SharedTestListener;
 
     /// Error type for the test fastboot implementation.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1787,10 +1751,7 @@ mod test {
 
     type CommandResult<T> = core::result::Result<T, TestError>;
     use gbl_async::block_on;
-    use std::{
-        collections::{BTreeMap, VecDeque},
-        io::Read,
-    };
+    use std::collections::{BTreeMap, VecDeque};
 
     enum OemResponse {
         Okay(String),
@@ -2057,86 +2018,13 @@ mod test {
         }
     }
 
-    struct TestTransport {
-        in_queue: VecDeque<VecDeque<u8>>,
-        out_queue: VecDeque<Vec<u8>>,
-    }
-
-    impl TestTransport {
-        fn new() -> Self {
-            Self { in_queue: VecDeque::new(), out_queue: VecDeque::new() }
-        }
-
-        fn add_input(&mut self, packet: &[u8]) {
-            self.in_queue.push_back(packet.to_vec().into());
-        }
-    }
-
-    impl Transport for TestTransport {
-        async fn receive(&mut self, out: &mut [u8]) -> Result<(usize, usize)> {
-            match self.in_queue.front_mut() {
-                Some(v) => {
-                    let (sz, rem) = v.read(out).map(|s| (s, v.len())).unwrap();
-                    (rem == 0).then(|| self.in_queue.pop_front());
-                    Ok((sz, rem))
-                }
-                _ => Err(Error::Other(Some("No more data"))),
-            }
-        }
-
-        async fn send_packet(&mut self, packet: &[u8]) -> Result<()> {
-            self.out_queue.push_back(packet.into());
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct TestTcpStream {
-        in_queue: VecDeque<u8>,
-        out_queue: VecDeque<u8>,
-        /// Size of each `write_exact()` call.
-        writes: Vec<usize>,
-    }
-
-    impl TestTcpStream {
-        /// Adds bytes to input stream.
-        fn add_input(&mut self, data: &[u8]) {
-            for v in data.iter() {
-                self.in_queue.push_back(*v);
-            }
-        }
-
-        /// Adds a length pre-fixed bytes stream.
-        fn add_length_prefixed_input(&mut self, data: &[u8]) {
-            self.add_input(&(data.len() as u64).to_be_bytes());
-            self.add_input(data);
-        }
-    }
-
-    impl TcpStream for TestTcpStream {
-        async fn read(&mut self, out: &mut [u8]) -> Result<usize> {
-            match self.in_queue.read(out).unwrap() {
-                0 => Err(Error::Disconnected),
-                v => Ok(v),
-            }
-        }
-
-        async fn write_exact(&mut self, data: &[u8]) -> Result<()> {
-            for v in data.iter() {
-                self.out_queue.push_back(*v);
-            }
-            self.writes.push(data.len());
-            Ok(())
-        }
-    }
-
     #[test]
     fn test_boot() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"boot");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"boot");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
     }
 
     #[test]
@@ -2146,12 +2034,12 @@ mod test {
             vars: BTreeMap::from([(("max-download-size", &[][..]), "0x400")]),
             ..Default::default()
         };
-        let mut transport = TestTransport::new();
-        transport.add_input(b"boot");
-        transport.add_input(b"getvar:max-download-size");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"boot");
+        transport.add_transport_input(b"getvar:max-download-size");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([b"FAILTest".into(), b"OKAY0x400".into(),])
         );
     }
@@ -2159,19 +2047,19 @@ mod test {
     #[test]
     fn test_non_exist_command() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"non_exist");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"non_exist");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
-        assert_eq!(transport.out_queue, [b"FAILCommand not found"]);
+        assert_eq!(transport.transport_out_queue(), [b"FAILCommand not found"]);
     }
 
     #[test]
     fn test_non_ascii_command_string() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"\xff\xff\xff");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"\xff\xff\xff");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
-        assert_eq!(transport.out_queue, [b"FAILInvalid Command"]);
+        assert_eq!(transport.transport_out_queue(), [b"FAILInvalid Command"]);
     }
 
     #[test]
@@ -2185,18 +2073,18 @@ mod test {
         ];
         fastboot_impl.vars = BTreeMap::from(vars);
 
-        let mut transport = TestTransport::new();
-        transport.add_input(b"getvar:var_0");
-        transport.add_input(b"getvar:var_1:a:b");
-        transport.add_input(b"getvar:var_1:c:d");
-        transport.add_input(b"getvar:var_1"); // Not Found
-        transport.add_input(b"getvar:var_2:e:f");
-        transport.add_input(b"getvar:var_3"); // Not Found
-        transport.add_input(b"getvar"); // Not Found
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"getvar:var_0");
+        transport.add_transport_input(b"getvar:var_1:a:b");
+        transport.add_transport_input(b"getvar:var_1:c:d");
+        transport.add_transport_input(b"getvar:var_1"); // Not Found
+        transport.add_transport_input(b"getvar:var_2:e:f");
+        transport.add_transport_input(b"getvar:var_3"); // Not Found
+        transport.add_transport_input(b"getvar"); // Not Found
 
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"OKAYval_0".into(),
                 b"OKAYval_1_a_b".into(),
@@ -2220,11 +2108,11 @@ mod test {
         ];
         fastboot_impl.vars = BTreeMap::from(vars);
 
-        let mut transport = TestTransport::new();
-        transport.add_input(b"getvar:all");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"getvar:all");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"INFOvar_0: val_0".into(),
                 b"INFOvar_1:a:b: val_1_a_b".into(),
@@ -2249,12 +2137,12 @@ mod test {
     #[test]
     fn test_download() {
         let download_content: Vec<u8> = (0..1024).map(|v| v as u8).collect();
-        let mut transport = TestTransport::new();
+        let mut transport = SharedTestListener::default();
         // Splits download into two batches.
         let (first, second) = download_content.as_slice().split_at(download_content.len() / 2);
-        transport.add_input(format!("download:{:#x}", download_content.len()).as_bytes());
-        transport.add_input(first);
-        transport.add_input(second);
+        transport.add_transport_input(format!("download:{:#x}", download_content.len()).as_bytes());
+        transport.add_transport_input(first);
+        transport.add_transport_input(second);
         let mut predownload_handler =
             |info: &mut dyn TestInfoSender| info.send_info(&"Info before download");
         let mut out = vec![];
@@ -2281,19 +2169,19 @@ mod test {
             b"OKAY".into(),
         ]);
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             expected,
             "expected:\n{}\nactual:\n{}",
             dump_transport(&expected),
-            dump_transport(&transport.out_queue)
+            dump_transport(&transport.transport_out_queue())
         );
         assert_eq!(out, download_content);
     }
 
     #[test]
     fn test_download_custom_failure_before_initiate() {
-        let mut transport = TestTransport::new();
-        transport.add_input(format!("download:{:#x}", 1024).as_bytes());
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(format!("download:{:#x}", 1024).as_bytes());
         let mut predownload_handler = |_: &mut dyn TestInfoSender| Err(Error::Aborted);
         let mut fastboot_impl = FastbootTest {
             predownload_handler: Some(&mut predownload_handler),
@@ -2302,31 +2190,31 @@ mod test {
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         let expected = VecDeque::<Vec<u8>>::from([b"FAILAborted".into()]);
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             expected,
             "expected:\n{}\nactual:\n{}",
             dump_transport(&expected),
-            dump_transport(&transport.out_queue)
+            dump_transport(&transport.transport_out_queue())
         );
     }
 
     #[test]
     fn test_download_not_enough_args() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"download");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"download");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
-        assert_eq!(transport.out_queue, [b"FAILNot enough arguments"]);
+        assert_eq!(transport.transport_out_queue(), [b"FAILNot enough arguments"]);
     }
 
     #[test]
     fn test_download_invalid_hex_string() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"download:hhh");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"download:hhh");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
-        assert_eq!(transport.out_queue.len(), 1);
-        assert!(transport.out_queue[0].starts_with(b"FAIL"));
+        assert_eq!(transport.transport_out_queue().len(), 1);
+        assert!(transport.transport_out_queue()[0].starts_with(b"FAIL"));
     }
 
     #[test]
@@ -2337,9 +2225,10 @@ mod test {
         let mut fastboot_impl =
             FastbootTest { download_handler: Some(&mut download_handler), ..Default::default() };
         let download_content: Vec<u8> = vec![0u8; 1024];
-        let mut transport = TestTransport::new();
-        transport.add_input(format!("download:{:#x}", download_content.len() - 1).as_bytes());
-        transport.add_input(&download_content[..]);
+        let mut transport = SharedTestListener::default();
+        transport
+            .add_transport_input(format!("download:{:#x}", download_content.len() - 1).as_bytes());
+        transport.add_transport_input(&download_content[..]);
         assert_eq!(
             block_on(run(&mut transport, &mut fastboot_impl)),
             Err(Error::Other(Some("Received more data than expected")))
@@ -2349,11 +2238,11 @@ mod test {
     #[test]
     fn test_download_size_overflows_u32() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"download:100000000");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"download:100000000");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"FAILDownload size overflows u32 (can't fit DATA message)".into(),
             ])
@@ -2363,8 +2252,8 @@ mod test {
     #[test]
     fn test_oem_cmd_oem_send_okay_info() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"oem oem-command");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"oem oem-command");
         fastboot_impl.oem_output = (
             Some(OemResponse::Okay("oem-return".into())),
             vec!["oem-info-1".into(), "oem-info-2".into()],
@@ -2373,7 +2262,7 @@ mod test {
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(fastboot_impl.oem_command, "oem-command");
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"INFOoem-info-1".into(),
                 b"INFOoem-info-2".into(),
@@ -2385,13 +2274,13 @@ mod test {
     #[test]
     fn test_oem_cmd_send_default_okay_info() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"oem oem-command");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"oem oem-command");
         fastboot_impl.oem_output = (None, vec!["oem-info-1".into(), "oem-info-2".into()], None);
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(fastboot_impl.oem_command, "oem-command");
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"INFOoem-info-1".into(),
                 b"INFOoem-info-2".into(),
@@ -2403,8 +2292,8 @@ mod test {
     #[test]
     fn test_oem_cmd_oem_send_fail_info() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"oem oem-command");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"oem oem-command");
         fastboot_impl.oem_output = (
             Some(OemResponse::Fail("oem-return".into())),
             vec!["oem-info-1".into(), "oem-info-2".into()],
@@ -2413,7 +2302,7 @@ mod test {
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(fastboot_impl.oem_command, "oem-command");
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"INFOoem-info-1".into(),
                 b"INFOoem-info-2".into(),
@@ -2425,14 +2314,14 @@ mod test {
     #[test]
     fn test_oem_cmd_oem_send_default_fail_info() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"oem oem-command");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"oem oem-command");
         fastboot_impl.oem_output =
             (None, vec!["oem-info-1".into(), "oem-info-2".into()], Some(Err("error".into())));
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(fastboot_impl.oem_command, "oem-command");
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"INFOoem-info-1".into(),
                 b"INFOoem-info-2".into(),
@@ -2444,47 +2333,47 @@ mod test {
     #[test]
     fn test_flash() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"flash:boot_a:0::");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"flash:boot_a:0::");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(fastboot_impl.flash_partition, "boot_a:0::");
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
     }
 
     #[test]
     fn test_flash_missing_partition() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"flash");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"flash");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
-        assert_eq!(transport.out_queue, [b"FAILMissing partition"]);
+        assert_eq!(transport.transport_out_queue(), [b"FAILMissing partition"]);
     }
 
     #[test]
     fn test_erase() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"erase:boot_a:0::");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"erase:boot_a:0::");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(fastboot_impl.erase_partition, "boot_a:0::");
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
     }
 
     #[test]
     fn test_erase_missing_partition() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"erase");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"erase");
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
-        assert_eq!(transport.out_queue, [b"FAILMissing partition"]);
+        assert_eq!(transport.transport_out_queue(), [b"FAILMissing partition"]);
     }
 
     #[test]
     fn test_upload() {
         let mut fastboot_impl: FastbootTest = Default::default();
         let upload_content: Vec<u8> = (0..1024).map(|v| v as u8).collect();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"upload");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"upload");
         fastboot_impl.upload_config = (
             upload_content.len().try_into().unwrap(),
             vec![
@@ -2494,7 +2383,7 @@ mod test {
         );
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"DATA00000400".into(),
                 upload_content[..upload_content.len() / 2].to_vec(),
@@ -2507,8 +2396,8 @@ mod test {
     #[test]
     fn test_upload_not_enough_data() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"upload");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"upload");
         fastboot_impl.upload_config = (0x400, vec![vec![0u8; 0x400 - 1]]);
         assert!(block_on(run(&mut transport, &mut fastboot_impl)).is_err());
     }
@@ -2516,8 +2405,8 @@ mod test {
     #[test]
     fn test_upload_more_data() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"upload");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"upload");
         fastboot_impl.upload_config = (0x400, vec![vec![0u8; 0x400 + 1]]);
         assert!(block_on(run(&mut transport, &mut fastboot_impl)).is_err());
     }
@@ -2525,14 +2414,14 @@ mod test {
     #[test]
     fn test_fetch() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"fetch:boot_a:0:::200:400");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"fetch:boot_a:0:::200:400");
         fastboot_impl
             .fetch_data
             .insert("boot_a:0::", (0x400, [vec![0u8; 0x200], vec![1u8; 0x400]].concat()));
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"DATA00000400".into(),
                 [1u8; 0x400].to_vec(),
@@ -2544,8 +2433,8 @@ mod test {
     #[test]
     fn test_fetch_not_enough_data() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"fetch:boot_a:0:::200:400");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"fetch:boot_a:0:::200:400");
         fastboot_impl
             .fetch_data
             .insert("boot_a:0::", (0x400 - 1, [vec![0u8; 0x200], vec![1u8; 0x400]].concat()));
@@ -2555,8 +2444,8 @@ mod test {
     #[test]
     fn test_fetch_more_data() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"fetch:boot_a:0:::200:400");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"fetch:boot_a:0:::200:400");
         fastboot_impl
             .fetch_data
             .insert("boot_a:0::", (0x400 + 1, [vec![0u8; 0x200], vec![1u8; 0x400]].concat()));
@@ -2566,20 +2455,20 @@ mod test {
     #[test]
     fn test_fetch_invalid_args() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"fetch");
-        transport.add_input(b"fetch:");
-        transport.add_input(b"fetch:boot_a");
-        transport.add_input(b"fetch:boot_a:200");
-        transport.add_input(b"fetch:boot_a::400");
-        transport.add_input(b"fetch:boot_a::");
-        transport.add_input(b"fetch:boot_a:xxx:400");
-        transport.add_input(b"fetch:boot_a:200:xxx");
-        transport.add_input(b"fetch:boot_a:0:100000000"); // u32 overflows
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"fetch");
+        transport.add_transport_input(b"fetch:");
+        transport.add_transport_input(b"fetch:boot_a");
+        transport.add_transport_input(b"fetch:boot_a:200");
+        transport.add_transport_input(b"fetch:boot_a::400");
+        transport.add_transport_input(b"fetch:boot_a::");
+        transport.add_transport_input(b"fetch:boot_a:xxx:400");
+        transport.add_transport_input(b"fetch:boot_a:200:xxx");
+        transport.add_transport_input(b"fetch:boot_a:0:100000000"); // u32 overflows
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
 
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"FAILMissing arguments".into(),
                 b"FAILNot enough arguments".into(),
@@ -2608,14 +2497,14 @@ mod test {
             ..Default::default()
         };
         let download_content: Vec<u8> = (0..1024).map(|v| v as u8).collect();
-        let mut tcp_stream: TestTcpStream = Default::default();
-        tcp_stream.add_input(TCP_HANDSHAKE_MESSAGE);
+        let mut tcp_stream = SharedTestListener::default();
+        tcp_stream.add_tcp_input(TCP_HANDSHAKE_MESSAGE);
         // Add two commands and verify both are executed.
-        tcp_stream.add_length_prefixed_input(b"getvar:max-download-size");
-        tcp_stream.add_length_prefixed_input(
+        tcp_stream.add_tcp_length_prefixed_input(b"getvar:max-download-size");
+        tcp_stream.add_tcp_length_prefixed_input(
             format!("download:{:#x}", download_content.len()).as_bytes(),
         );
-        tcp_stream.add_length_prefixed_input(&download_content[..]);
+        tcp_stream.add_tcp_length_prefixed_input(&download_content[..]);
         let _ = block_on(tcp_stream.run_session(&mut fastboot_impl));
         let expected: &[&[u8]] = &[
             b"FB01",
@@ -2623,15 +2512,15 @@ mod test {
             b"\x00\x00\x00\x00\x00\x00\x00\x0cDATA00000400",
             b"\x00\x00\x00\x00\x00\x00\x00\x04OKAY",
         ];
-        assert_eq!(tcp_stream.out_queue, VecDeque::from(expected.concat()));
+        assert_eq!(tcp_stream.tcp_out_queue(), VecDeque::from(expected.concat()));
         // Each response goes out in a single write, with its length prefix.
-        assert_eq!(tcp_stream.writes, expected.iter().map(|v| v.len()).collect::<Vec<_>>());
+        assert_eq!(tcp_stream.tcp_writes(), expected.iter().map(|v| v.len()).collect::<Vec<_>>());
         assert_eq!(download, download_content);
     }
 
     #[test]
     fn test_fastboot_tcp_send_packet_writes() {
-        let mut tcp_stream: TestTcpStream = Default::default();
+        let mut tcp_stream = SharedTestListener::default();
         let mut transport = TcpTransport { tcp: &mut tcp_stream, remaining_packet: 0 };
         // A packet of up to `MAX_RESPONSE_SIZE` goes out in one write with its length prefix.
         let small = [0x5au8; MAX_RESPONSE_SIZE];
@@ -2639,7 +2528,7 @@ mod test {
         // A larger packet, e.g. upload data, is written after its length prefix.
         let large = [0xa5u8; MAX_RESPONSE_SIZE + 1];
         block_on(transport.send_packet(&large)).unwrap();
-        assert_eq!(tcp_stream.writes, [8 + small.len(), 8, large.len()]);
+        assert_eq!(tcp_stream.tcp_writes(), [8 + small.len(), 8, large.len()]);
         let expected = [
             &(small.len() as u64).to_be_bytes()[..],
             &small[..],
@@ -2647,14 +2536,14 @@ mod test {
             &large[..],
         ]
         .concat();
-        assert_eq!(tcp_stream.out_queue, VecDeque::from(expected));
+        assert_eq!(tcp_stream.tcp_out_queue(), VecDeque::from(expected));
     }
 
     #[test]
     fn test_fastboot_tcp_invalid_handshake() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut tcp_stream: TestTcpStream = Default::default();
-        tcp_stream.add_input(b"ABCD");
+        let mut tcp_stream = SharedTestListener::default();
+        tcp_stream.add_tcp_input(b"ABCD");
         assert_eq!(
             block_on(tcp_stream.run_session(&mut fastboot_impl)).unwrap_err(),
             Error::InvalidHandshake
@@ -2664,10 +2553,10 @@ mod test {
     #[test]
     fn test_fastboot_tcp_packet_size_exceeds_buffer() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut tcp_stream: TestTcpStream = Default::default();
-        tcp_stream.add_input(TCP_HANDSHAKE_MESSAGE);
-        tcp_stream.add_input(&(MAX_COMMAND_SIZE + 1).to_be_bytes());
-        tcp_stream.add_input(&vec![0u8; MAX_COMMAND_SIZE + 1]);
+        let mut tcp_stream = SharedTestListener::default();
+        tcp_stream.add_tcp_input(TCP_HANDSHAKE_MESSAGE);
+        tcp_stream.add_tcp_input(&(MAX_COMMAND_SIZE + 1).to_be_bytes());
+        tcp_stream.add_tcp_input(&vec![0u8; MAX_COMMAND_SIZE + 1]);
         assert_eq!(
             block_on(tcp_stream.run_session(&mut fastboot_impl)).unwrap_err(),
             Error::BufferTooSmall(Some(4097))
@@ -2677,57 +2566,57 @@ mod test {
     #[test]
     fn test_reboot() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"reboot");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"reboot");
         let res = block_on(process_next_command(&mut transport, &mut fastboot_impl));
         assert_eq!(res, Err(Error::Aborted));
         assert_eq!(fastboot_impl.reboot_mode, Some(RebootMode::Normal));
-        assert_eq!(transport.out_queue[0], b"OKAY");
+        assert_eq!(transport.transport_out_queue()[0], b"OKAY");
         // Failure is expected here because test reboot implementation always returns, which
         // automatically generates a fastboot failure packet.
-        assert!(transport.out_queue[1].starts_with(b"FAIL"));
+        assert!(transport.transport_out_queue()[1].starts_with(b"FAIL"));
     }
 
     #[test]
     fn test_reboot_bootloader() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"reboot-bootloader");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"reboot-bootloader");
         let res = block_on(process_next_command(&mut transport, &mut fastboot_impl));
         assert_eq!(res, Err(Error::Aborted));
         assert_eq!(fastboot_impl.reboot_mode, Some(RebootMode::Bootloader));
-        assert_eq!(transport.out_queue[0], b"OKAY");
+        assert_eq!(transport.transport_out_queue()[0], b"OKAY");
         // Failure is expected here because test reboot implementation always returns, which
         // automatically generates a fastboot failure packet.
-        assert!(transport.out_queue[1].starts_with(b"FAIL"));
+        assert!(transport.transport_out_queue()[1].starts_with(b"FAIL"));
     }
 
     #[test]
     fn test_reboot_fastboot() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"reboot-fastboot");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"reboot-fastboot");
         let res = block_on(process_next_command(&mut transport, &mut fastboot_impl));
         assert_eq!(res, Err(Error::Aborted));
         assert_eq!(fastboot_impl.reboot_mode, Some(RebootMode::Fastboot));
-        assert_eq!(transport.out_queue[0], b"OKAY");
+        assert_eq!(transport.transport_out_queue()[0], b"OKAY");
         // Failure is expected here because test reboot implementation always returns, which
         // automatically generates a fastboot failure packet.
-        assert!(transport.out_queue[1].starts_with(b"FAIL"));
+        assert!(transport.transport_out_queue()[1].starts_with(b"FAIL"));
     }
 
     #[test]
     fn test_reboot_recovery() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"reboot-recovery");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"reboot-recovery");
         let res = block_on(process_next_command(&mut transport, &mut fastboot_impl));
         assert_eq!(res, Err(Error::Aborted));
         assert_eq!(fastboot_impl.reboot_mode, Some(RebootMode::Recovery));
-        assert_eq!(transport.out_queue[0], b"OKAY");
+        assert_eq!(transport.transport_out_queue()[0], b"OKAY");
         // Failure is expected here because test reboot implementation always returns, which
         // automatically generates a fastboot failure packet.
-        assert!(transport.out_queue[1].starts_with(b"FAIL"));
+        assert!(transport.transport_out_queue()[1].starts_with(b"FAIL"));
     }
 
     #[test]
@@ -2736,13 +2625,13 @@ mod test {
             vars: BTreeMap::from([(("max-download-size", &[][..]), "0x400")]),
             ..Default::default()
         };
-        let mut transport = TestTransport::new();
-        transport.add_input(b"getvar:max-download-size");
-        transport.add_input(b"continue");
-        transport.add_input(b"getvar:max-download-size");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"getvar:max-download-size");
+        transport.add_transport_input(b"continue");
+        transport.add_transport_input(b"getvar:max-download-size");
         block_on(run(&mut transport, &mut fastboot_impl)).unwrap();
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"OKAY0x400".into(),
                 b"INFOContinuing to boot...".into(),
@@ -2754,38 +2643,41 @@ mod test {
     #[test]
     fn test_continue_run_tcp() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut tcp_stream: TestTcpStream = Default::default();
-        tcp_stream.add_input(TCP_HANDSHAKE_MESSAGE);
-        tcp_stream.add_length_prefixed_input(b"continue");
+        let mut tcp_stream = SharedTestListener::default();
+        tcp_stream.add_tcp_input(TCP_HANDSHAKE_MESSAGE);
+        tcp_stream.add_tcp_length_prefixed_input(b"continue");
         block_on(tcp_stream.run_session(&mut fastboot_impl)).unwrap();
     }
 
     #[test]
     fn test_set_active() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"set_active:a");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"set_active:a");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
         assert_eq!(fastboot_impl.active_slot, Some("a".into()));
     }
 
     #[test]
     fn test_set_active_missing_slot() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"set_active");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"set_active");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"FAILMissing slot".into()]));
+        assert_eq!(
+            transport.transport_out_queue(),
+            VecDeque::<Vec<u8>>::from([b"FAILMissing slot".into()])
+        );
     }
 
     #[test]
     fn test_flashing_lock() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"flashing lock");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"flashing lock");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
         assert_eq!(
             fastboot_impl.last_write_lock_state_call,
             Some((LockType::Device, LockState::Locked))
@@ -2796,10 +2688,10 @@ mod test {
     fn test_flashing_unlock_unlockable() {
         let mut fastboot_impl =
             FastbootTest { unlockability: Some(Unlockability::Allowed), ..Default::default() };
-        let mut transport = TestTransport::new();
-        transport.add_input(b"flashing unlock");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"flashing unlock");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
         assert_eq!(
             fastboot_impl.last_write_lock_state_call,
             Some((LockType::Device, LockState::Unlocked))
@@ -2809,10 +2701,10 @@ mod test {
     #[test]
     fn test_flashing_lock_critical() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"flashing lock_critical");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"flashing lock_critical");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
         assert_eq!(
             fastboot_impl.last_write_lock_state_call,
             Some((LockType::Critical, LockState::Locked))
@@ -2822,10 +2714,10 @@ mod test {
     #[test]
     fn test_flashing_unlock_critical() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"flashing unlock_critical");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"flashing unlock_critical");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
         assert_eq!(
             fastboot_impl.last_write_lock_state_call,
             Some((LockType::Critical, LockState::Unlocked))
@@ -2836,10 +2728,13 @@ mod test {
     fn test_command_exec() {
         let mut fastboot_impl =
             FastbootTest { command_exec_res: Some(Err("test".into())), ..Default::default() };
-        let mut transport = TestTransport::new();
-        transport.add_input(b"flash test");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"flash test");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"FAILtest".into()]));
+        assert_eq!(
+            transport.transport_out_queue(),
+            VecDeque::<Vec<u8>>::from([b"FAILtest".into()])
+        );
         assert_eq!(&fastboot_impl.command_exec_args, "flash test");
     }
 
@@ -2861,15 +2756,15 @@ mod test {
                 command_exec_res: Some(Ok(CommandExecType::Prohibited)),
                 ..Default::default()
             };
-            let mut transport = TestTransport::new();
-            transport.add_input(cmd.as_bytes());
+            let mut transport = SharedTestListener::default();
+            transport.add_transport_input(cmd.as_bytes());
             assert_eq!(
                 block_on(process_next_command(&mut transport, &mut fastboot_impl)),
                 Ok(false),
                 "cmd: {cmd}",
             );
             assert_eq!(
-                transport.out_queue,
+                transport.transport_out_queue(),
                 VecDeque::<Vec<u8>>::from([b"FAILCommand not allowed.".into()]),
                 "cmd: {cmd}",
             );
@@ -2897,15 +2792,15 @@ mod test {
                 command_exec_res: Some(Ok(CommandExecType::CustomImpl)),
                 ..Default::default()
             };
-            let mut transport = TestTransport::new();
-            transport.add_input(cmd.as_bytes());
+            let mut transport = SharedTestListener::default();
+            transport.add_transport_input(cmd.as_bytes());
             assert_eq!(
                 block_on(process_next_command(&mut transport, &mut fastboot_impl)),
                 Ok(false),
                 "cmd: {cmd}",
             );
             assert_eq!(
-                transport.out_queue,
+                transport.transport_out_queue(),
                 VecDeque::<Vec<u8>>::from([
                     b"FAILInternal error: firmware attempted to override a protected command"
                         .into()
@@ -2932,15 +2827,15 @@ mod test {
                 command_exec_res: Some(Ok(CommandExecType::CustomImpl)),
                 ..Default::default()
             };
-            let mut transport = TestTransport::new();
-            transport.add_input(b"fetch:boot_a:0:400");
+            let mut transport = SharedTestListener::default();
+            transport.add_transport_input(b"fetch:boot_a:0:400");
             assert_eq!(
                 block_on(process_next_command(&mut transport, &mut fastboot_impl)),
                 Ok(false),
             );
             assert_eq!(fastboot_impl.command_exec_send_res, Some(Err(Error::InvalidInput)));
             assert_eq!(
-                transport.out_queue,
+                transport.transport_out_queue(),
                 VecDeque::<Vec<u8>>::from([b"FAILInvalidInput".into()])
             );
         }
@@ -2952,12 +2847,12 @@ mod test {
             command_exec_res: Some(Ok(CommandExecType::CustomImpl)),
             ..Default::default()
         };
-        let mut transport = TestTransport::new();
-        transport.add_input(b"fetch:boot_a:0:400");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"fetch:boot_a:0:400");
         assert_eq!(block_on(process_next_command(&mut transport, &mut fastboot_impl)), Ok(false));
         assert_eq!(fastboot_impl.command_exec_send_res, Some(Err(Error::InvalidInput)));
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([
                 b"FAILInternal error: firmware attempted to override a protected command".into()
             ]),
@@ -2971,10 +2866,13 @@ mod test {
     fn get_unlock_ability_helper(unlockability: Unlockability, expected: &str) {
         let mut fastboot_impl =
             FastbootTest { unlockability: Some(unlockability), ..Default::default() };
-        let mut transport = TestTransport::new();
-        transport.add_input(b"flashing get_unlock_ability");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"flashing get_unlock_ability");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([expected.as_bytes().into()]));
+        assert_eq!(
+            transport.transport_out_queue(),
+            VecDeque::<Vec<u8>>::from([expected.as_bytes().into()])
+        );
     }
 
     #[test]
@@ -2989,8 +2887,8 @@ mod test {
 
     fn stream_test_helper(input: &str, expected: Option<StreamCommand<&str>>) {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(input.as_bytes());
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(input.as_bytes());
         let _ = block_on(run(&mut transport, &mut fastboot_impl));
 
         // Minor hack to get Option<StreamCommand<T>> of different types to compare.
@@ -3077,11 +2975,11 @@ mod test {
     #[test]
     fn test_snapshot_update() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"snapshot-update:cancel");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"snapshot-update:cancel");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
         assert_eq!(fastboot_impl.snapshot_update_cmd, Some("cancel".into()));
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
     }
 
     #[test]
@@ -3091,12 +2989,12 @@ mod test {
                 snapshot_update_output: (vec!["snapshotted".into()], Some(Ok(()))),
                 ..Default::default()
             };
-            let mut transport = TestTransport::new();
-            transport.add_input(input);
+            let mut transport = SharedTestListener::default();
+            transport.add_transport_input(input);
             block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
             assert_eq!(fastboot_impl.snapshot_update_cmd, Some("".into()));
             assert_eq!(
-                transport.out_queue,
+                transport.transport_out_queue(),
                 VecDeque::<Vec<u8>>::from([b"INFOsnapshotted".into(), b"OKAY".into()])
             );
         }
@@ -3111,12 +3009,12 @@ mod test {
             ),
             ..Default::default()
         };
-        let mut transport = TestTransport::new();
-        transport.add_input(b"snapshot-update:invalid");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"snapshot-update:invalid");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
         assert_eq!(fastboot_impl.snapshot_update_cmd, Some("invalid".into()));
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([b"FAILInvalid parameter to snapshot-update".into()])
         );
     }
@@ -3124,30 +3022,30 @@ mod test {
     #[test]
     fn test_gsi_wipe() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"gsi:wipe");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"gsi:wipe");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
         assert_eq!(fastboot_impl.gsi_command, Some(GsiCommand::Wipe));
     }
 
     #[test]
     fn test_gsi_disable() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"gsi:disable");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"gsi:disable");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
         assert_eq!(fastboot_impl.gsi_command, Some(GsiCommand::Disable));
     }
 
     #[test]
     fn test_gsi_status() {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(b"gsi:status");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"gsi:status");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
-        assert_eq!(transport.out_queue, VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
+        assert_eq!(transport.transport_out_queue(), VecDeque::<Vec<u8>>::from([b"OKAY".into()]));
         assert_eq!(fastboot_impl.gsi_command, Some(GsiCommand::Status));
     }
 
@@ -3155,11 +3053,11 @@ mod test {
     fn test_gsi_error() {
         let mut fastboot_impl =
             FastbootTest { gsi_res: Some(Err("No DSU is installed".into())), ..Default::default() };
-        let mut transport = TestTransport::new();
-        transport.add_input(b"gsi:status");
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(b"gsi:status");
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([b"FAILNo DSU is installed".into()])
         );
         assert_eq!(fastboot_impl.gsi_command, Some(GsiCommand::Status));
@@ -3169,11 +3067,11 @@ mod test {
     /// `FastbootImplementation::gsi()`.
     fn check_gsi_invalid_args(input: &[u8]) {
         let mut fastboot_impl: FastbootTest = Default::default();
-        let mut transport = TestTransport::new();
-        transport.add_input(input);
+        let mut transport = SharedTestListener::default();
+        transport.add_transport_input(input);
         block_on(process_next_command(&mut transport, &mut fastboot_impl)).unwrap();
         assert_eq!(
-            transport.out_queue,
+            transport.transport_out_queue(),
             VecDeque::<Vec<u8>>::from([b"FAILInvalid arguments".into()])
         );
         assert_eq!(fastboot_impl.gsi_command, None);
