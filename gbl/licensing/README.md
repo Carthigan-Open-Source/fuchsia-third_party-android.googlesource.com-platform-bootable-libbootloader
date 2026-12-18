@@ -55,3 +55,27 @@ license text or unsupported license kind, it will fail the build.
 
 Host-only code that has no impact on the produced binaries, such as unittests,
 does not need to be included in these licensing mechanisms.
+
+## Release Branch Freeze
+
+Android Settings ships a frozen per-major-release `LICENSE_prod` snapshot at
+`platform/bootable/prebuilts/licenses/<major>/<arch>/LICENSE_prod`. Forked
+release branches (`gbl-android<N>`) should set `summary_out` on each shipping
+prod `merged_license()` target, check in golden JSON summaries under `gbl/efi/`,
+and wire `frozen_license_test()` (`@bazel_skylib//rules:diff_test.bzl`) into
+`@gbl//tests:tests_prod` (or `@gbl//tests` on older branches).
+
+Because the summary hashes the full merged `LICENSE_prod` file, any change to
+the merged license text (including upstream license text edits or formatter
+changes, not just dependency changes) also fails the test and requires a
+refresh and sync.
+
+To generate or refresh a golden summary from the repo root of an ACK checkout
+(omit `--config=gbl` on standalone `uefi-gbl-mainline`):
+
+```shell
+tools/bazel build --config=gbl @gbl//efi:LICENSE_<arch>_prod.summary.json
+install -m 0644 \
+    "$(tools/bazel cquery --config=gbl --output=files @gbl//efi:LICENSE_<arch>_prod.summary.json)" \
+    bootable/libbootloader/gbl/efi/frozen_<arch>_prod_license.json
+```
