@@ -1349,8 +1349,7 @@ mod test {
 
     #[test]
     fn read_is_device_unlocked_value_obtained() {
-        let mut gbl_ops = FakeGblOps::new(&[]);
-        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut gbl_ops = FakeGblOps::new(&[]).unlocked();
 
         let mut avb_ops = GblAvbOps::new(&mut gbl_ops, None, &mut [], false);
 

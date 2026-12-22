@@ -19,13 +19,19 @@ use crate::{
     protocol::{Protocol, ProtocolInfo, Requirement},
     versioned_protocol,
 };
-use efi_types::{EfiGuid, GblEfiAvfProtocol, Identified, GBL_EFI_AVF_PROTOCOL_REVISION};
+use efi_types::{
+    EfiGuid, GblEfiAvfDiceScheme, GblEfiAvfProtocol, Identified, GBL_EFI_AVF_DICE_SCHEME_INVALID,
+    GBL_EFI_AVF_PROTOCOL_REVISION,
+};
 use liberror::{Error, Result};
 
 /// `GBL_EFI_AVF_PROTOCOL` implementation.
 pub struct GblAvfProtocol;
 
 versioned_protocol!(GblAvfProtocol, GBL_EFI_AVF_PROTOCOL_REVISION);
+
+/// The first protocol revision providing `get_dice_scheme()`.
+const GET_DICE_SCHEME_REVISION: Revision = Revision { major: 1, minor: 1 };
 
 impl ProtocolInfo for GblAvfProtocol {
     type InterfaceType = GblEfiAvfProtocol;
@@ -86,6 +92,28 @@ impl Protocol<'_, GblAvfProtocol> {
 
         Ok(used_size)
     }
+
+    /// Wraps `GBL_EFI_AVF_PROTOCOL.GetDiceScheme()`.
+    ///
+    /// Returns `Ok(None)` if the protocol revision predates the method.
+    pub fn get_dice_scheme(&self) -> Result<Option<GblEfiAvfDiceScheme>> {
+        // TODO(b/573389119): `self.revision()` creates `&GblEfiAvfProtocol` (UB on rev < 1.1).
+        if self.revision() < GET_DICE_SCHEME_REVISION {
+            return Ok(None);
+        }
+
+        let mut scheme = GBL_EFI_AVF_DICE_SCHEME_INVALID;
+        // SAFETY:
+        // * `self.interface_ptr()` points to a valid object established by `Protocol::new()`.
+        // * `get_dice_scheme` is guaranteed to exist as the revision is checked above.
+        // * `scheme` is a non-null `GblEfiAvfDiceScheme` available for write, used only within
+        //   the call.
+        unsafe {
+            efi_call!(self.interface().get_dice_scheme, self.interface_ptr(), &mut scheme)?;
+        }
+
+        Ok(Some(scheme))
+    }
 }
 
 #[cfg(test)]
@@ -95,6 +123,7 @@ mod test {
     use crate::test::run_test_with_mock_protocol;
     use efi_types::{
         EfiStatus, EFI_STATUS_BUFFER_TOO_SMALL, EFI_STATUS_INVALID_PARAMETER, EFI_STATUS_SUCCESS,
+        GBL_EFI_AVF_DICE_SCHEME_V1,
     };
 
     #[test]
@@ -407,6 +436,59 @@ mod test {
                 avf_protocol.read_secretkeeper_public_key(&mut key_buffer),
                 Err(Error::BufferTooSmall(Some(EXPECTED_REQUIRED_SIZE)))
             );
+        });
+    }
+
+    #[test]
+    fn get_dice_scheme_provided() {
+        /// Mock `GBL_EFI_AVF_PROTOCOL.GetDiceScheme` callback reporting the V1 scheme.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `scheme` is non-null, aligned for `GblEfiAvfDiceScheme`,
+        /// and valid for exclusive writes of one `GblEfiAvfDiceScheme` for the duration of this
+        /// call.
+        unsafe extern "efiapi" fn c_get_dice_scheme(
+            _: *mut GblEfiAvfProtocol,
+            scheme: *mut GblEfiAvfDiceScheme,
+        ) -> EfiStatus {
+            // SAFETY:
+            // * Contract (raw pointer write `*scheme`; `GblEfiAvfDiceScheme: Copy` has no drop
+            //   glue): `scheme` is non-null, aligned, and valid for exclusive writes per this
+            //   function's `# Safety` contract.
+            unsafe { *scheme = GBL_EFI_AVF_DICE_SCHEME_V1 };
+            EFI_STATUS_SUCCESS
+        }
+
+        let c_interface = GblEfiAvfProtocol {
+            revision: GBL_EFI_AVF_PROTOCOL_REVISION,
+            get_dice_scheme: Some(c_get_dice_scheme),
+            ..Default::default()
+        };
+
+        run_test_with_mock_protocol(c_interface, |avf_protocol| {
+            assert_eq!(avf_protocol.get_dice_scheme(), Ok(Some(GBL_EFI_AVF_DICE_SCHEME_V1)));
+        });
+    }
+
+    #[test]
+    fn get_dice_scheme_revision_1_0() {
+        // C callback implementation that must not be called.
+        extern "efiapi" fn c_unreachable(
+            _: *mut GblEfiAvfProtocol,
+            _: *mut GblEfiAvfDiceScheme,
+        ) -> EfiStatus {
+            unreachable!()
+        }
+
+        let c_interface = GblEfiAvfProtocol {
+            revision: 0x0001_0000,
+            get_dice_scheme: Some(c_unreachable),
+            ..Default::default()
+        };
+
+        run_test_with_mock_protocol(c_interface, |avf_protocol| {
+            assert_eq!(avf_protocol.get_dice_scheme(), Ok(None));
         });
     }
 }

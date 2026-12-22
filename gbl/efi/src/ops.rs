@@ -46,6 +46,8 @@ use efi_types::{
     EfiGuid, GblEfiAvbDeviceStatus, GblEfiAvbKeyValidationStatus, GblEfiAvbLoadedPartition,
     GblEfiAvbProperty, GblEfiAvbVerificationResult, GblEfiDeviceTreeMetadata,
     GblEfiFastbootMessageType, GblEfiVerifiedDeviceTree, EFI_RESET_TYPE_COLD, EFI_STATUS_SUCCESS,
+    GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA,
+    GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE, GBL_EFI_AVF_DICE_SCHEME_V1,
     GBL_EFI_BOOT_BUFFER_TYPE_PVMFW_DATA, GBL_EFI_FASTBOOT_COMMAND_EXEC_RESULT_CUSTOM_IMPL,
     GBL_EFI_FASTBOOT_COMMAND_EXEC_RESULT_DEFAULT_IMPL,
     GBL_EFI_FASTBOOT_COMMAND_EXEC_RESULT_PROHIBITED, GBL_EFI_FASTBOOT_MESSAGE_TYPE_FAIL,
@@ -59,6 +61,7 @@ use gbl_async::block_on;
 use gbl_storage::{BlockIo, Disk, Gpt};
 use liberror::{Error, Result};
 use libgbl::{
+    android_boot::AvfDiceScheme,
     constants::{FASTBOOT_PARTITION_TYPE_LEN, IMAGE_NAME_MAX_LEN},
     device_tree::{
         DtComponent, DtComponentSource, DtComponentType, DtComponentsRegistry,
@@ -835,6 +838,22 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
         }
     }
 
+    fn avf_get_dice_scheme(&mut self) -> Result<AvfDiceScheme> {
+        match self.open_avf_protocol()?.get_dice_scheme()? {
+            None | Some(GBL_EFI_AVF_DICE_SCHEME_V1) => Ok(AvfDiceScheme::V1),
+            Some(GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA) => {
+                Ok(AvfDiceScheme::CompatSplitRootVbmeta)
+            }
+            Some(GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE) => {
+                Ok(AvfDiceScheme::CompatSplitRootVbmetaPqDice)
+            }
+            Some(scheme) => {
+                efi_println!(self.efi_entry, "Unknown AVF DICE scheme {:#x}", scheme.0);
+                Err(Error::Unsupported)
+            }
+        }
+    }
+
     type ReservedMemory = GblVendorReservedMemory;
 
     fn get_partition_buffer(
@@ -1318,6 +1337,7 @@ mod test {
     use ::efi::protocol::Revision;
     use core::iter::Empty;
     use efi_mocks::{protocol::gbl_efi_avb::GblAvbProtocol, MockEfi};
+    use efi_types::{GblEfiAvfDiceScheme, GBL_EFI_AVF_DICE_SCHEME_INVALID};
     use libgbl::{
         device_tree::{
             DtComponentSourceMetadata, DtSourceLocation, SelectedDtComponent, SelectedDtComponents,
@@ -2276,6 +2296,38 @@ mod test {
         let mut ops = Ops::new(installed.entry(), &[], None, 0);
 
         assert_eq!(ops.avf_is_supported(), Ok(false));
+    }
+
+    #[test]
+    fn ops_avf_get_dice_scheme() {
+        for (input, expected) in [
+            (None, Ok(AvfDiceScheme::V1)),
+            (Some(GBL_EFI_AVF_DICE_SCHEME_V1), Ok(AvfDiceScheme::V1)),
+            (
+                Some(GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA),
+                Ok(AvfDiceScheme::CompatSplitRootVbmeta),
+            ),
+            (
+                Some(GBL_EFI_AVF_DICE_SCHEME_COMPAT_SPLIT_ROOT_VBMETA_PQ_DICE),
+                Ok(AvfDiceScheme::CompatSplitRootVbmetaPqDice),
+            ),
+            (Some(GBL_EFI_AVF_DICE_SCHEME_INVALID), Err(Error::Unsupported)),
+            (Some(GblEfiAvfDiceScheme(2)), Err(Error::Unsupported)),
+            (Some(GblEfiAvfDiceScheme(0x10003)), Err(Error::Unsupported)),
+        ] {
+            let mut mock_efi = MockEfi::new();
+            mock_efi.con_out.expect_write_str().returning(|_| Ok(()));
+            let mut avf = GblAvfProtocol::default();
+            avf.expect_get_dice_scheme().return_once(move || Ok(input));
+            mock_efi
+                .boot_services
+                .expect_find_first_and_open::<GblAvfProtocol>()
+                .return_once(move || Ok(avf));
+
+            let installed = mock_efi.install();
+            let mut ops = Ops::new(installed.entry(), &[], None, 0);
+            assert_eq!(ops.avf_get_dice_scheme(), expected);
+        }
     }
 
     /// Helper for testing `GblAvfProtocol.read_vendor_dice_handover`

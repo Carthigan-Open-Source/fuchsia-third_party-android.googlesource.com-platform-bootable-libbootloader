@@ -353,8 +353,7 @@ mod test {
     #[test]
     fn verify_with_corrupted_kernel_unlocked_succeeds() {
         let storage = create_storage();
-        let mut ops = create_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = create_gbl_ops(&storage).unlocked();
         let expect_rollback = ops.avb_ops.rollbacks.clone();
 
         let (_, zbi_items_buffer) =
@@ -370,11 +369,10 @@ mod test {
     #[test]
     fn verify_with_corrupted_vbmetadata_unlocked_succeeds() {
         let storage = create_storage();
-        let mut ops = create_gbl_ops(&storage);
-        // Unlock and corrupt vbmeta.
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = create_gbl_ops(&storage).unlocked();
         let expect_rollback = ops.avb_ops.rollbacks.clone();
 
+        // Corrupt vbmeta.
         corrupt_data(&mut ops, "vbmeta_a");
 
         let (_, zbi_items_buffer) = test_verify_zircon(&mut ops, true, KernelState::Valid).unwrap();
@@ -388,10 +386,9 @@ mod test {
     #[test]
     fn verify_with_io_error_unlocked_fails() {
         let storage = create_storage();
-        let mut ops = create_gbl_ops(&storage);
+        let mut ops = create_gbl_ops(&storage).unlocked();
 
         // Unlocked, but some verification callback returns I/O error.
-        ops.avb_device_status.is_unlocked = true;
         ops.avb_ops.rollbacks.insert(TEST_ROLLBACK_INDEX_LOCATION, Err(IoError::Io));
 
         // Even when unlocked, I/O error represents a critical failure and

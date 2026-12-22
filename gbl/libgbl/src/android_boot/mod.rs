@@ -39,6 +39,7 @@ use misc::AndroidBootMode;
 mod avf;
 #[cfg(test)]
 pub(crate) use avf::test::DUMMY_VENDOR_HANDOVER;
+pub use avf::AvfDiceScheme;
 use avf::{avf_fixup_host_dt, avf_update_bootconfig, BootInfo};
 
 pub(crate) mod hasher;
@@ -268,6 +269,8 @@ pub fn android_load_verify_fixup<'a, 'b>(
     let avf_enabled = !images.pvmfw.is_empty();
     if avf_enabled {
         let sw = ops.start_stopwatch();
+        let dice_scheme = ops.avf_get_dice_scheme()?;
+        gbl_println!(ops, "AVF DICE scheme: {dice_scheme:?}");
         let vmdtbo = selected.as_ref().and_then(|v| v.vmdtbo).map_or(&[][..], |v| v.dt);
         let mut pvmfw_buffer = ops.get_boot_buffer(BootBufferType::PvmfwData)?;
         let (pvmfw, pvmfw_bin_len) = pvmfw_load(
@@ -275,7 +278,14 @@ pub fn android_load_verify_fixup<'a, 'b>(
             images.pvmfw,
             &mut pvmfw_buffer,
             kernel.attributes(),
-            &BootInfo::new(unlocked, is_recovery, status.color, &verify_data),
+            &BootInfo::new(
+                unlocked,
+                is_recovery,
+                status.color,
+                &verify_data,
+                dice_scheme,
+                images.boot_os_version,
+            ),
             vmdtbo,
         )?;
         avf_fixup_host_dt(ops, &mut fdt, pvmfw, pvmfw_bin_len, &verify_data)?;
@@ -2344,8 +2354,7 @@ pub(crate) mod tests {
             }
             _ => Err(Error::NotFound),
         };
-        let mut ops = default_test_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.get_partition_buffer_handler = Some(&get_partition_buffer_handler);
         let mut buffers = TestBootBuffer::new();
         let (_, _, kernel) =
@@ -2375,8 +2384,7 @@ pub(crate) mod tests {
              _: Option<&CStr>,
              _: Option<Vec<AvbProperty<'_>>>,
              _: Option<Vec<AvbPartition<'_>>>| Err(avb::IoError::Io);
-        let mut ops = default_test_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.get_partition_buffer_handler = Some(&get_partition_buffer_handler);
         ops.avb_handle_verification_result = Some(&mut handler);
         let mut buffers = TestBootBuffer::new();
@@ -2543,11 +2551,10 @@ pub(crate) mod tests {
             Ok(into_refmut_bytes(pvmfw_data.borrow_mut()))
         };
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         // Rollback required by `vbmeta_disabled.img`.
         ops.avb_ops.rollbacks = HashMap::from([(0, Ok(0))]);
         ops.avf_is_supported = true;
-        ops.avb_device_status.is_unlocked = true;
         ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
         ops.get_boot_buffer_handler = Some(&get_boot_buffer_handler);
         let mut buffers = TestBootBuffer::new();
@@ -2598,11 +2605,10 @@ pub(crate) mod tests {
         let get_boot_buffer_handler =
             |ty: BootBufferType| panic!("Unexpected request for the {ty:?} buffer");
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         // Rollback required by `vbmeta_disabled.img`.
         ops.avb_ops.rollbacks = HashMap::from([(0, Ok(0))]);
         ops.avf_is_supported = avf_is_supported;
-        ops.avb_device_status.is_unlocked = true;
         ops.get_boot_buffer_handler = Some(&get_boot_buffer_handler);
         let mut buffers = TestBootBuffer::new();
         android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
@@ -2630,11 +2636,10 @@ pub(crate) mod tests {
         let get_boot_buffer_handler =
             |_: BootBufferType| Ok(into_refmut_bytes(pvmfw_data.borrow_mut()));
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         // Rollback required by `vbmeta_disabled.img`.
         ops.avb_ops.rollbacks = HashMap::from([(0, Ok(0))]);
         ops.avf_is_supported = true;
-        ops.avb_device_status.is_unlocked = true;
         ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
         ops.get_boot_buffer_handler = Some(&get_boot_buffer_handler);
         let mut buffers = TestBootBuffer::new();
@@ -2854,10 +2859,9 @@ pub(crate) mod tests {
     #[test]
     fn test_android_main_blank_unprovisioned_disk_enters_fastboot() {
         let storage = FakeGblOpsStorage::default();
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.current_slot = Some(Err(Error::NotFound));
         ops.slot_count = Some(Err(Error::NotFound));
-        ops.avb_device_status.is_unlocked = true;
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
 
         let listener: SharedTestListener = Default::default();
@@ -2972,8 +2976,7 @@ pub(crate) mod tests {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
-        let mut ops = default_test_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
 
         let listener: SharedTestListener = Default::default();
@@ -3015,8 +3018,7 @@ pub(crate) mod tests {
     fn test_android_main_reboot_if_set_active_to_different_slot() {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
-        let mut ops = default_test_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
 
         let listener: SharedTestListener = Default::default();
@@ -3120,8 +3122,7 @@ pub(crate) mod tests {
             Ok(())
         };
 
-        let mut ops = default_test_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.get_partition_buffer_handler = Some(&get_partition_buffer_handler);
         ops.sync_partition_buffer_handler = Some(&mut sync_partition_buffer_handler);
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
@@ -3170,9 +3171,8 @@ pub(crate) mod tests {
         storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
-        ops.avb_device_status.is_unlocked = true;
         let listener: SharedTestListener = Default::default();
         let mut buffers = TestBootBuffer::new();
         let (ramdisk, fdt, kernel, _) = android_main(&mut ops, buffers.get(), |fb| {
@@ -3225,9 +3225,8 @@ pub(crate) mod tests {
         storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
-        ops.avb_device_status.is_unlocked = true;
         let listener: SharedTestListener = Default::default();
         let mut buffers = TestBootBuffer::new();
         let (ramdisk, fdt, kernel, _) = android_main(&mut ops, buffers.get(), |fb| {
@@ -3282,9 +3281,8 @@ pub(crate) mod tests {
         storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
-        ops.avb_device_status.is_unlocked = true;
         let listener: SharedTestListener = Default::default();
         let mut buffers = TestBootBuffer::new();
         let res = android_main(&mut ops, buffers.get(), |fb| {
@@ -3357,9 +3355,8 @@ pub(crate) mod tests {
         storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
-        ops.avb_device_status.is_unlocked = true;
 
         let listener: SharedTestListener = Default::default();
         let data = read_test_data("android/boot_v2_a.img");
@@ -3409,9 +3406,8 @@ pub(crate) mod tests {
         storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v1_a.img"));
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
-        ops.avb_device_status.is_unlocked = true;
         let listener: SharedTestListener = Default::default();
         let mut buffers = TestBootBuffer::new();
         let res = android_main(&mut ops, buffers.get(), |fb| {
@@ -3459,9 +3455,8 @@ pub(crate) mod tests {
             Err(Error::SecurityViolation)
         };
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
-        ops.avb_device_status.is_unlocked = true;
         ops.handle_loaded_os_handler = Some(&mut handler);
 
         let listener: SharedTestListener = Default::default();
@@ -3485,9 +3480,8 @@ pub(crate) mod tests {
         storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
-        ops.avb_device_status.is_unlocked = true;
 
         let listener: SharedTestListener = Default::default();
         let data = read_test_data("android/boot_v2_a.img");
@@ -3530,9 +3524,8 @@ pub(crate) mod tests {
         storage.add_raw_device(c"vbmeta_b", read_test_data("android/vbmeta_v2_b.img"));
         storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
-        ops.avb_device_status.is_unlocked = true;
 
         let listener: SharedTestListener = Default::default();
         let data = read_test_data("android/boot_v2_b.img");
@@ -3681,9 +3674,8 @@ androidboot.gbl.perf.io.boot=300
             Ok(())
         };
 
-        let mut ops = default_test_gbl_ops(&storage);
+        let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.avb_ops.rollbacks = HashMap::from([(0, Ok(0))]);
-        ops.avb_device_status.is_unlocked = true;
         ops.avb_partition_attributes = Some(Ok(vec![virt_part]));
         ops.avf_is_supported = with_avf;
         ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);

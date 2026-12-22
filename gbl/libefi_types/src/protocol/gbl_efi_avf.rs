@@ -19,7 +19,7 @@ use core::mem::MaybeUninit;
 use libutils::zero_init_slice;
 
 use crate::{
-    defs::{EfiGuid, EfiStatus, GblEfiAvfProtocol},
+    defs::{EfiGuid, EfiStatus, GblEfiAvfDiceScheme, GblEfiAvfProtocol},
     protocol::{check_required_params, slice_from_raw_parts_mut, BridgeToRust, Provider},
     status::{EfiError, EfiResult},
     Identified,
@@ -51,6 +51,13 @@ pub trait GblEfiAvf {
     ///   omits the corresponding device tree property in that case. Do not report this by
     ///   returning `Ok(0)`, which GBL reads as a present-but-empty key.
     fn read_secretkeeper_public_key(&self, buffer: &mut [u8]) -> EfiResult<usize>;
+
+    /// Implementation of `GBL_EFI_AVF_PROTOCOL.GetDiceScheme`, revision 1.1+.
+    ///
+    /// Returns the `GBL_EFI_AVF_DICE_SCHEME_*` value that defines how GBL derives its DICE layers
+    /// on this device. It must never change for the lifetime of the device, see the protocol
+    /// documentation.
+    fn get_dice_scheme(&self) -> EfiResult<GblEfiAvfDiceScheme>;
 }
 
 impl Identified for GblEfiAvfProtocol {
@@ -68,6 +75,7 @@ unsafe impl<R: GblEfiAvf> BridgeToRust<R> for GblEfiAvfProtocol {
             revision: rust_impl.revision(),
             read_vendor_dice_handover: Some(Provider::<_, R>::read_vendor_dice_handover),
             read_secretkeeper_public_key: Some(Provider::<_, R>::read_secretkeeper_public_key),
+            get_dice_scheme: Some(Provider::<_, R>::get_dice_scheme),
         }
     }
 }
@@ -166,6 +174,37 @@ impl<R: GblEfiAvf> Provider<'_, GblEfiAvfProtocol, R> {
         })()
         .into()
     }
+
+    /// Implementation of `GBL_EFI_AVF_PROTOCOL.GetDiceScheme`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure:
+    ///
+    /// * `interface` is a pointer from [`Self::to_ptr`] for a live, pinned `Self` that outlives the
+    ///   call, invoked within the protocol's TPL/concurrency rules.
+    /// * If `scheme` is non-null and aligned, it is exclusively valid for writes of a
+    ///   `GblEfiAvfDiceScheme` for the call, disjoint from `interface`.
+    ///
+    /// On `EFI_SUCCESS`, `*scheme` is initialized.
+    unsafe extern "efiapi" fn get_dice_scheme(
+        interface: *mut GblEfiAvfProtocol,
+        scheme: *mut GblEfiAvfDiceScheme,
+    ) -> EfiStatus {
+        // SAFETY: By `# Safety`, `interface` is a valid `Self::to_ptr` pointer for this call and
+        // obeys the protocol's TPL/concurrency rules.
+        let rust_impl = unsafe { Self::to_rust(interface) };
+        (|| {
+            check_required_params(&[&scheme])?;
+            let value = rust_impl.get_dice_scheme()?;
+            // SAFETY: `scheme` is non-null and aligned (checked above) and, by `# Safety`,
+            // exclusively valid for writes of a `GblEfiAvfDiceScheme` for this call. `write()`
+            // does not read the possibly uninitialized prior contents.
+            unsafe { scheme.write(value) };
+            Ok(())
+        })()
+        .into()
+    }
 }
 
 #[cfg(test)]
@@ -174,7 +213,7 @@ mod test {
     use crate::{
         defs::{
             EFI_STATUS_BUFFER_TOO_SMALL, EFI_STATUS_INVALID_PARAMETER, EFI_STATUS_SUCCESS,
-            EFI_STATUS_UNSUPPORTED,
+            EFI_STATUS_UNSUPPORTED, GBL_EFI_AVF_DICE_SCHEME_V1,
         },
         protocol::test::buffer_range,
     };
@@ -382,5 +421,46 @@ mod test {
 
         assert_eq!(status, EFI_STATUS_UNSUPPORTED);
         assert_eq!(size, buffer.len());
+    }
+
+    #[test]
+    fn get_dice_scheme_null_or_misaligned_invalid_parameter() {
+        let mock = create_mock();
+        let provider = pin!(Provider::<GblEfiAvfProtocol, _>::new(&mock));
+        let (interface, table) = protocol_ptr_and_table(provider.as_ref());
+        let get_dice_scheme_fn = table.get_dice_scheme.unwrap();
+        let mut backing = [0u32; 2];
+        let unaligned_scheme =
+            backing.as_mut_ptr().wrapping_byte_add(1).cast::<GblEfiAvfDiceScheme>();
+        assert!(!unaligned_scheme.is_aligned());
+
+        for bad_scheme in
+            [null_mut(), without_provenance_mut::<GblEfiAvfDiceScheme>(1), unaligned_scheme]
+        {
+            // SAFETY: `interface` is from `Provider::to_ptr` for the live pinned `provider` (per
+            // `protocol_ptr_and_table`); `bad_scheme` is null or misaligned, so
+            // `get_dice_scheme_fn` rejects it before writing.
+            let status = unsafe { get_dice_scheme_fn(interface, bad_scheme) };
+            assert_eq!(status, EFI_STATUS_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn get_dice_scheme_uninit_success() {
+        let mut mock = create_mock();
+        mock.expect_get_dice_scheme().returning(|| Ok(GBL_EFI_AVF_DICE_SCHEME_V1));
+        let provider = pin!(Provider::<GblEfiAvfProtocol, _>::new(&mock));
+        let (interface, table) = protocol_ptr_and_table(provider.as_ref());
+        let get_dice_scheme_fn = table.get_dice_scheme.unwrap();
+        let mut scheme = MaybeUninit::<GblEfiAvfDiceScheme>::uninit();
+
+        // SAFETY: `interface` is from `Provider::to_ptr` for the live pinned `provider` (per
+        // `protocol_ptr_and_table`); `scheme` is an uninitialized local `GblEfiAvfDiceScheme`
+        // disjoint from `interface`.
+        let status = unsafe { get_dice_scheme_fn(interface, scheme.as_mut_ptr()) };
+
+        assert_eq!(status, EFI_STATUS_SUCCESS);
+        // SAFETY: By `get_dice_scheme`'s postcondition, `scheme` is initialized on `EFI_SUCCESS`.
+        assert_eq!(unsafe { scheme.assume_init() }, GBL_EFI_AVF_DICE_SCHEME_V1);
     }
 }

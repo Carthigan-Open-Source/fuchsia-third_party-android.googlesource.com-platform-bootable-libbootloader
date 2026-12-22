@@ -486,8 +486,7 @@ mod test {
     /// Tests that unlocked mode ignores avb failures
     fn test_zircon_main_unlock_ignore_avb_failures(slot: SlotIndex) {
         let storage = create_storage();
-        let mut ops = create_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = create_gbl_ops(&storage).unlocked();
         ops.avb_ops
             .rollbacks
             .insert(TEST_ROLLBACK_INDEX_LOCATION, Ok(TEST_ROLLBACK_INDEX_VALUE + 1));
@@ -535,8 +534,7 @@ mod test {
     /// Tests that vbmeta items are ignored if it is corrupted.
     fn test_zircon_main_unlock_ignore_vbmeta_items_if_corrupted(slot: SlotIndex) {
         let storage = create_storage();
-        let mut ops = create_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = create_gbl_ops(&storage).unlocked();
         let part = format!("vbmeta_{}", char::from(slot));
         ops.flip_partition_bytes(&part, 0, 64);
         let mut load_buffer = AlignedBuffer::new(256 * 1024, ZIRCON_KERNEL_ALIGNMENT);
@@ -588,8 +586,7 @@ mod test {
     fn test_zircon_main_fastboot_boot_succeed_on_valid_images(slot: SlotIndex) {
         let listener = SharedTestListener::default();
         let storage = create_storage();
-        let mut ops = create_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = create_gbl_ops(&storage).unlocked();
         let mut load_buffer = AlignedBuffer::new(256 * 1024, ZIRCON_KERNEL_ALIGNMENT);
         let bootimg = read_test_data("zircon_fastboot_bootimg");
         set_next_boot_slot(&mut ops, slot);
@@ -711,8 +708,7 @@ mod test {
     fn test_zircon_main_fastboot_boot_unlock_ignore_avb_failure() {
         let listener = SharedTestListener::default();
         let storage = create_storage();
-        let mut ops = create_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = create_gbl_ops(&storage).unlocked();
         ops.avb_ops
             .rollbacks
             .insert(TEST_ROLLBACK_INDEX_LOCATION, Ok(TEST_ROLLBACK_INDEX_VALUE + 1));
@@ -743,8 +739,7 @@ mod test {
     fn test_zircon_main_fastboot_boot_unlock_ignore_vbmeta_items_if_corrupted() {
         let listener = SharedTestListener::default();
         let storage = create_storage();
-        let mut ops = create_gbl_ops(&storage);
-        ops.avb_device_status.is_unlocked = true;
+        let mut ops = create_gbl_ops(&storage).unlocked();
         ops.avb_ops
             .rollbacks
             .insert(TEST_ROLLBACK_INDEX_LOCATION, Ok(TEST_ROLLBACK_INDEX_VALUE + 1));
