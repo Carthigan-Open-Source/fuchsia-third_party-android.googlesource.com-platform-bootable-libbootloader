@@ -383,7 +383,9 @@ fn test_gbl_boot_control(entry: &EfiEntry) -> Result<()> {
 fn test_gbl_avf(entry: &EfiEntry) -> Result<()> {
     let protocol = expect_one_handle_for_protocol::<GblAvfProtocol>(entry)?;
 
-    field_check!(protocol, read_vendor_dice_handover, read_secretkeeper_public_key)
+    field_check!(protocol, read_vendor_dice_handover, read_secretkeeper_public_key)?;
+    protocol.get_dice_scheme()?;
+    Ok(())
 }
 
 fn test_gbl_boot_memory(entry: &EfiEntry) -> Result<()> {
