@@ -1251,6 +1251,7 @@ gbl_rust_crate_repository(
     ],
     path = "external/rust/android-crates-io/crates/zerocopy",
     proc_macro_deps = ["@zerocopy_derive"],
+    rustc_flags = ["--cfg=no_zerocopy_allocator_api_1_100_0"],
 )
 
 gbl_rust_crate_repository(
@@ -1264,6 +1265,7 @@ gbl_rust_crate_repository(
     crate_name = "zerocopy",
     path = "external/rust/android-crates-io/crates/zerocopy",
     proc_macro_deps = ["@zerocopy_derive"],
+    rustc_flags = ["--cfg=no_zerocopy_allocator_api_1_100_0"],
 )
 
 gbl_rust_crate_repository(
