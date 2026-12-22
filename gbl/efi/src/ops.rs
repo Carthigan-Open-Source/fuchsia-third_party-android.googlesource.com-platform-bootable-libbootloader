@@ -170,6 +170,7 @@ pub struct Ops<'a, 'b> {
     pub os: Option<Os>,
     pub base_sp: usize,
     pause_fastboot: bool,
+    avf_vendor_dice_handover_read: bool,
     time: Option<EfiTime<'a>>,
     metrics: Mutex<GblMetrics>,
 }
@@ -192,6 +193,7 @@ impl<'a, 'b> Ops<'a, 'b> {
             os,
             base_sp,
             pause_fastboot: false,
+            avf_vendor_dice_handover_read: false,
             time: None,
             metrics: Mutex::new(GblMetrics::default()),
         }
@@ -811,7 +813,12 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
     }
 
     fn avf_read_vendor_dice_handover<'c>(&mut self, buffer: &'c mut [u8]) -> Result<&'c [u8]> {
-        let handover_size = self.open_avf_protocol()?.read_vendor_dice_handover(buffer)?;
+        if self.avf_vendor_dice_handover_read {
+            return Err(Error::InvalidState);
+        }
+        let protocol = self.open_avf_protocol()?;
+        self.avf_vendor_dice_handover_read = true;
+        let handover_size = protocol.read_vendor_dice_handover(buffer)?;
 
         Ok(&buffer[..handover_size])
     }
@@ -2397,6 +2404,51 @@ mod test {
             ),
             Err(Error::BufferTooSmall(Some(EXPECTED_SIZE))),
         );
+    }
+
+    #[test]
+    fn ops_avf_read_vendor_dice_handover_called_at_most_once() {
+        const HANDOVER_TO_APPLY: &[u8] = b"handover";
+        let mut mock_efi = MockEfi::new();
+        let mut avf = GblAvfProtocol::default();
+        avf.expect_read_vendor_dice_handover().return_once(move |buffer| {
+            buffer[..HANDOVER_TO_APPLY.len()].copy_from_slice(HANDOVER_TO_APPLY);
+            Ok(HANDOVER_TO_APPLY.len())
+        });
+        mock_efi
+            .boot_services
+            .expect_find_first_and_open::<GblAvfProtocol>()
+            .return_once(move || Ok(avf));
+
+        let installed = mock_efi.install();
+        let mut ops = Ops::new(installed.entry(), &[], None, 0);
+        let mut handover_buffer = [0x0; HANDOVER_TO_APPLY.len()];
+        assert_eq!(ops.avf_read_vendor_dice_handover(&mut handover_buffer), Ok(HANDOVER_TO_APPLY));
+        assert_eq!(
+            ops.avf_read_vendor_dice_handover(&mut handover_buffer),
+            Err(Error::InvalidState)
+        );
+    }
+
+    #[test]
+    fn ops_avf_read_vendor_dice_handover_no_retry_after_error() {
+        const EXPECTED_SIZE: usize = 10;
+        let mut mock_efi = MockEfi::new();
+        let mut avf = GblAvfProtocol::default();
+        avf.expect_read_vendor_dice_handover()
+            .return_once(move |_| Err(Error::BufferTooSmall(Some(EXPECTED_SIZE))));
+        mock_efi
+            .boot_services
+            .expect_find_first_and_open::<GblAvfProtocol>()
+            .return_once(move || Ok(avf));
+
+        let installed = mock_efi.install();
+        let mut ops = Ops::new(installed.entry(), &[], None, 0);
+        assert_eq!(
+            ops.avf_read_vendor_dice_handover(&mut []),
+            Err(Error::BufferTooSmall(Some(EXPECTED_SIZE)))
+        );
+        assert_eq!(ops.avf_read_vendor_dice_handover(&mut []), Err(Error::InvalidState));
     }
 
     /// Helper for testing `GblAvfProtocol.read_secretkeeper_public_key`
