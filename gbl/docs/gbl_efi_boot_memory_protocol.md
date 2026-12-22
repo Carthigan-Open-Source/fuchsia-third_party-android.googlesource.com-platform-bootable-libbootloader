@@ -130,6 +130,14 @@ valid for read and write operations throughout the lifetime of the GBL
 application. It is up to GBL to interpret and validate the content in the memory
 before use.
 
+If `GBL_EFI_PARTITION_BUFFER_FLAG_PRELOADED` is set, all `Size` bytes of the
+buffer must hold partition data from the start of the partition: GBL cannot
+tell how much of a buffer was loaded, so the buffer can be smaller than the
+partition but must not be partially loaded. For a chained partition, whose AVB
+footer and vbmeta libavb reads from the partition itself, the buffer should
+hold the entire partition so that GBL also reads those from it. If it holds
+less, GBL reads them from storage.
+
 Certain partition images have specific alignment requirements. For example,
 DTB/DTBO images must be loaded into 8-byte aligned buffers. Failure to meet
 these requirements may cause GBL to process the image data incorrectly. Thus,

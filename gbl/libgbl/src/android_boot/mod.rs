@@ -20,7 +20,10 @@ use crate::{
         boot_items::{BootItem, BootItemContainer},
         split_loaded_android, AsyncTaskState, GblFastbootEntry, LoadedImageInfo,
     },
-    gbl_avb::{ops::query_partition_buffer, ArrayMaxSpecializedParts, LoadPartition, Verification},
+    gbl_avb::{
+        ops::query_partition_buffer, ArrayMaxSpecializedParts, LoadPartition, SpecializedPartition,
+        Verification,
+    },
     gbl_println,
     metrics::{FirmwareVersionMetrics, GblMetrics, GblTime},
     misc::{read_bootloader_message_to, write_bootloader_message},
@@ -28,6 +31,7 @@ use crate::{
     slots::{slotted_part, Slot},
     GblOps, Result,
 };
+use arrayvec::ArrayVec;
 use bootparams::{bootconfig::BootConfigBuilder, entry::CommandlineParser};
 use core::{ffi::CStr, fmt::Write, ops::Range};
 use fdt::Fdt;
@@ -78,6 +82,11 @@ pub const STANDARD_PARTITIONS: &[LoadPartition] = &[
     // LINT.ThenChange(/gbl/docs/gbl_efi_avb_protocol.md:always_verify_partitions)
 ];
 
+/// vbmeta partitions that libavb reads via `get_preloaded_partition()`. Adding them to the
+/// partition list lets GBL query their firmware buffers; no hash descriptor names them, so libavb
+/// only uses their preloaded buffers instead of loading them as verified images.
+const VBMETA_PARTITIONS: [&str; 3] = ["vbmeta", "vbmeta_system", "vbmeta_vendor"];
+
 /// Loads Android images from the given slot on disk and fixes up bootconfig, commandline, and FDT.
 ///
 /// On success, returns a tuple of (ramdisk, fdt, kernel).
@@ -98,6 +107,17 @@ pub fn android_load_verify_fixup<'a, 'b>(
         "FW requested {} extra partitions to be loaded/verified",
         requested_partitions.len()
     );
+    let vbmeta_partitions: ArrayVec<SpecializedPartition, { VBMETA_PARTITIONS.len() }> =
+        VBMETA_PARTITIONS
+            .iter()
+            .map(|name| {
+                Ok(SpecializedPartition {
+                    name: (*name).try_into()?,
+                    verification: Some(Verification::IfExists),
+                    ..Default::default()
+                })
+            })
+            .collect::<Result<_>>()?;
 
     // Holds the partitions to verify and their firmware-provided buffers. A buffer is queried when
     // libavb first accesses its partition, so verification overlaps with firmware preloading. The
@@ -107,6 +127,7 @@ pub fn android_load_verify_fixup<'a, 'b>(
         .iter()
         .copied()
         .chain(requested_partitions.iter().map(LoadPartition::PlatformSpecific))
+        .chain(vbmeta_partitions.iter().map(LoadPartition::PlatformSpecific))
     {
         // TODO(b/578053084): libavb lacks a required/optional partition concept: with verification
         // enabled it requires only requested partitions listed in vbmeta descriptors, whereas with
@@ -2391,6 +2412,50 @@ pub(crate) mod tests {
         let (_, _, kernel) =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
         assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
+    }
+
+    #[test]
+    fn test_android_load_verify_fixup_vbmeta_preloaded_buffer() {
+        let valid_vbmeta = read_test_data("android/vbmeta_v2_a.img");
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"boot_a", read_test_data("android/boot_v2_a.img"));
+        // Disk vbmeta is zeroed so boot only succeeds when the preloaded vbmeta buffer is used.
+        storage.add_raw_device(c"vbmeta_a", vec![0; valid_vbmeta.len()]);
+
+        let vbmeta_buf = RefCell::new(valid_vbmeta);
+        let queried = RefCell::new(vec![]);
+        let get_partition_buffer_handler = |part: LoadPartition| {
+            queried.borrow_mut().push(part.name().to_string());
+            match part {
+                LoadPartition::PlatformSpecific(p) if p.name.as_str() == "vbmeta" => {
+                    Ok(PartitionBuffer::Preloaded(into_refmut_bytes(vbmeta_buf.borrow_mut())))
+                }
+                _ => Err(Error::NotFound),
+            }
+        };
+
+        let mut reported_partitions = Vec::new();
+        let mut handle_res = |_,
+                              _: Option<&CStr>,
+                              _: Option<Vec<AvbProperty<'_>>>,
+                              parts: Option<Vec<AvbPartition<'_>>>| {
+            if let Some(parts) = parts {
+                reported_partitions
+                    .extend(parts.iter().map(|p| p.name.to_str().unwrap().to_owned()));
+            }
+            Ok(())
+        };
+
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.get_partition_buffer_handler = Some(&get_partition_buffer_handler);
+        ops.avb_handle_verification_result = Some(&mut handle_res);
+
+        let mut buffers = TestBootBuffer::new();
+        let (_, _, kernel) =
+            android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
+        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
+        assert!(queried.borrow().iter().any(|p| p == "vbmeta"));
+        assert_eq!(reported_partitions, ["boot"]);
     }
 
     /// Helper for checking V2 image loaded from slot A and in normal mode.
