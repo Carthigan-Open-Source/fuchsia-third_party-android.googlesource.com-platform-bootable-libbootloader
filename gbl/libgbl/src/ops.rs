@@ -1650,6 +1650,9 @@ pub(crate) mod test {
         /// For return by `avf_read_vendor_dice_handover`
         pub avf_vendor_dice_handover: Option<&'a [u8]>,
 
+        /// For return by `avf_read_secretkeeper_public_key`
+        pub avf_secretkeeper_public_key: Option<Result<Option<&'a [u8]>, Error>>,
+
         /// Handler of `fastboot_get_staged`
         pub get_staged_handler:
             Option<&'a mut dyn FnMut(&mut [u8]) -> Result<(usize, usize), Error>>,
@@ -2009,12 +2012,16 @@ pub(crate) mod test {
             &mut self,
             buffer: &'c mut [u8],
         ) -> Result<Option<&'c [u8]>, Error> {
-            if !self.avf_is_supported {
-                return Err(Error::Unsupported);
-            }
-
-            let (out, _) = buffer.split_at_mut(Self::GBL_TEST_AVF_SECRET_KEEPER_PUBLIC_KEY.len());
-            out.copy_from_slice(Self::GBL_TEST_AVF_SECRET_KEEPER_PUBLIC_KEY);
+            let key = match self.avf_secretkeeper_public_key {
+                Some(res) => res?,
+                None if self.avf_is_supported => Some(Self::GBL_TEST_AVF_SECRET_KEEPER_PUBLIC_KEY),
+                None => return Err(Error::Unsupported),
+            };
+            let Some(key) = key else {
+                return Ok(None);
+            };
+            let (out, _) = buffer.split_at_mut(key.len());
+            out.copy_from_slice(key);
             Ok(Some(out))
         }
 

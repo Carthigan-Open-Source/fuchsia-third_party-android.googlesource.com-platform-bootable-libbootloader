@@ -486,8 +486,7 @@ where
     const SECRETKEEPER_KEY_BUFFER_SIZE: usize = 128;
 
     let mut sk_buf = [0u8; SECRETKEEPER_KEY_BUFFER_SIZE];
-    let secretkeeper_public_key = ops.avf_read_secretkeeper_public_key(&mut sk_buf).ok().flatten();
-    if let Some(sk_key) = secretkeeper_public_key {
+    if let Some(sk_key) = ops.avf_read_secretkeeper_public_key(&mut sk_buf)? {
         target_dt.set_property(avf_node_path, SK_PUB_KEY_PROP, sk_key)?;
     }
 
@@ -1155,6 +1154,24 @@ pub(crate) mod test {
         assert_eq!(fdt.get_property(HOST_DT_AVF_PATH, SK_PUB_KEY_PROP).unwrap(), sk_key);
     }
 
+    #[test]
+    fn test_fixup_host_dt_secretkeeper_error() {
+        let digest = TestVerifyData::default();
+        let mut ops = FakeGblOps::new(&[][..]);
+        ops.avf_is_supported = true;
+        ops.avf_secretkeeper_public_key = Some(Err(Error::Other(None)));
+        let dummy_buf = [0u8; 4];
+        let dummy_len = 2;
+
+        let mut hostdt_buf = AlignedBuffer::new(1024, 8);
+        let mut fdt = Fdt::new_empty(&mut hostdt_buf[..]).unwrap();
+
+        assert_eq!(
+            avf_fixup_host_dt(&mut ops, &mut fdt, &dummy_buf, dummy_len, &digest),
+            Err(Error::Other(None)),
+        );
+    }
+
     /// Returns `digest` as a NUL-terminated lowercase hex string.
     fn hex_cstr(digest: &[u8]) -> Vec<u8> {
         digest.iter().map(|b| format!("{b:02x}")).chain(["\0".into()]).collect::<String>().into()
@@ -1271,7 +1288,8 @@ pub(crate) mod test {
         let boot_info =
             BootInfo::new(false, false, BootStateColor::Green, &digest, AvfDiceScheme::V1, 0);
         let mut ops = FakeGblOps::new(&[][..]);
-        ops.avf_is_supported = false;
+        ops.avf_is_supported = true;
+        ops.avf_secretkeeper_public_key = Some(Ok(None));
 
         let mut refdt_buf = AlignedBuffer::new(1024, 8);
         let (ref_dt_size, ref_dt_padded_size, _) =
@@ -1282,6 +1300,22 @@ pub(crate) mod test {
         refdt.get_property(REF_DT_AVF_PATH, VENDOR_HASH_PROP).unwrap_err();
         refdt.get_property(REF_DT_AVF_PATH, SK_PUB_KEY_PROP).unwrap_err();
         ensure_avb_props(refdt, REF_DT_AVB_PATH);
+    }
+
+    #[test]
+    fn test_write_reference_dt_secretkeeper_error() {
+        let digest = TestVerifyData::default();
+        let boot_info =
+            BootInfo::new(false, false, BootStateColor::Green, &digest, AvfDiceScheme::V1, 0);
+        let mut ops = FakeGblOps::new(&[][..]);
+        ops.avf_is_supported = true;
+        ops.avf_secretkeeper_public_key = Some(Err(Error::Other(None)));
+
+        let mut refdt_buf = AlignedBuffer::new(1024, 8);
+        assert_eq!(
+            pvmfw_build_reference_dt(&mut ops, &mut refdt_buf, &boot_info),
+            Err(Error::Other(None)),
+        );
     }
 
     #[test]
