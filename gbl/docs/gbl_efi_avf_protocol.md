@@ -109,10 +109,12 @@ On function call, this points to the handover buffer size provided by
 `Handover`. The implementation is free to provide vendor handover up to this
 size.
 
-If the buffer is not large enough to fit the handover, the function should
-update `HandoverSize` with the required size and return `EFI_BUFFER_TOO_SMALL`;
-GBL will then allocate a larger buffer and repeat the `ReadVendorDiceHandover`
-call.
+GBL invokes `ReadVendorDiceHandover` at most once per GBL execution and does not
+retry on `EFI_BUFFER_TOO_SMALL`, so firmware does not need to cache the handover
+across calls and may return an error (such as `EFI_ACCESS_DENIED`) if called
+more than once. If the buffer is not large enough to fit the handover, the
+function should update `HandoverSize` with the required size and return
+`EFI_BUFFER_TOO_SMALL`, and GBL will refuse to boot.
 
 `HandoverSize` must be also updated on success to let GBL determine the provided
 handover size.
@@ -165,11 +167,11 @@ mainly adopted by the ecosystem.
 
 ### Status Codes Returned
 
-| Return Code            | Semantics                                                                        |
-| :--------------------- | :------------------------------------------------------------------------------- |
-| `EFI_SUCCESS`          | Handover was successfully written.                                               |
-| `EFI_BUFFER_TOO_SMALL` | The buffer is too small; `HandoverSize` has been updated with the required size. |
-| Other                  | Error loading vendor DICE handover; GBL will refuse to boot                      |
+| Return Code            | Semantics                                                                                                 |
+| :--------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `EFI_SUCCESS`          | Handover was successfully written.                                                                        |
+| `EFI_BUFFER_TOO_SMALL` | The buffer is too small; `HandoverSize` has been updated with the required size; GBL will refuse to boot. |
+| Other                  | Error loading vendor DICE handover (including subsequent calls); GBL will refuse to boot.                 |
 
 ## GBL_EFI_AVF_PROTOCOL.ReadSecretKeeperPublicKey()
 
