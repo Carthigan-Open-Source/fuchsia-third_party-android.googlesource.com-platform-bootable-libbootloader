@@ -2701,6 +2701,9 @@ where
         );
         if !matches!(res, Ok(CommandExecType::DefaultImpl)) {
             self.state.current_download_crc = None;
+            // Clear any previously staged GBL data (from `oem gbl-stage`) so it does not shadow
+            // vendor data staged by a subsequent custom command during `fastboot get_staged`.
+            self.state.stage_data_type = None;
         }
         let res = res?;
         if matches!(res, CommandExecType::CustomImpl)
@@ -8866,6 +8869,62 @@ pub(crate) mod test {
                 b"FAILToo many arguments",
                 b"FAILInvalid block index",
                 b"FAILBlock device is not for GPT",
+                b"OKAY",
+            ]),
+            "\nActual Transport output:\n{}",
+            listener.dump_transport_out_queue()
+        );
+    }
+
+    #[test]
+    fn test_fastboot_command_exec_clears_stage_data_type() {
+        let storage = FakeGblOpsStorage::default();
+        let buffers = vec![Some(vec![0u8; KiB!(1)]); 1];
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        gbl_ops.avb_device_status.is_unlocked = true;
+
+        let vendor_data = b"vendor_staged_data";
+        let mut data: &[u8] = vendor_data;
+        let mut get_staged_handler = |out: &mut [u8]| {
+            let to_read = min(out.len(), data.len());
+            out[..to_read].clone_from_slice(&data[..to_read]);
+            data = &data[to_read..];
+            Ok((to_read, data.len()))
+        };
+        gbl_ops.get_staged_handler = Some(&mut get_staged_handler);
+
+        let mut cmd_exec_handler =
+            |cmd: Vec<String>, _: &mut [u8], _: usize| match cmd.join(":").as_str() {
+                "flash:custom_stage" => Ok(CommandExecType::CustomImpl),
+                _ => Ok(CommandExecType::DefaultImpl),
+            };
+        gbl_ops.fastboot_command_exec_handler = Some(&mut cmd_exec_handler);
+
+        let listener: SharedTestListener = Default::default();
+        let (transports, tcp) = (&mut [&listener], &listener);
+        // Stage GBL trace data first, then run a custom command before upload.
+        listener.add_transport_input(b"oem gbl-stage trace");
+        listener.add_transport_input(b"flash:custom_stage");
+        listener.add_transport_input(b"upload");
+        listener.add_transport_input(b"continue");
+
+        block_on(run_gbl_fastboot_stack::<2>(
+            &mut gbl_ops,
+            buffers,
+            transports,
+            Some(tcp),
+            Default::default(),
+        ));
+
+        assert_eq!(
+            listener.transport_out_queue(),
+            make_expected_transport_out(&[
+                b"OKAY",
+                b"OKAY",
+                format!("INFOUploading {} bytes...", vendor_data.len()).as_bytes(),
+                format!("DATA{:08x}", vendor_data.len()).as_bytes(),
+                vendor_data,
+                b"OKAY",
                 b"OKAY",
             ]),
             "\nActual Transport output:\n{}",
