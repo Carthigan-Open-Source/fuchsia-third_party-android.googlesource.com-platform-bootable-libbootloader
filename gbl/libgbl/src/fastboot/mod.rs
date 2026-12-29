@@ -460,6 +460,8 @@ pub enum LoadedImageInfo {
         fdt: usize,
         /// Raw decompressed size of kernel.
         kernel: usize,
+        /// Whether GBL populated `BootBufferType::PvmfwData`.
+        pvmfw_loaded: bool,
     },
     /// Fuchsia loaded images.
     #[cfg(feature = "fuchsia")]
@@ -478,13 +480,21 @@ pub enum LoadedImageInfo {
 pub fn split_loaded_android<'a>(
     info: LoadedImageInfo,
     mut boot_buffer: BootBuffer<'a>,
-) -> Option<(&'a [u8], &'a [u8], LoadedKernel<'a>, &'a mut [u8])> {
-    let LoadedImageInfo::Android { ramdisk, fdt, kernel } = info else {
+) -> Option<(LoadedImages<'a>, &'a mut [u8])> {
+    let LoadedImageInfo::Android { ramdisk, fdt, kernel, pvmfw_loaded } = info else {
         return None;
     };
     let unused = boot_buffer.boot_items().split_unused();
     let kernel = LoadedKernel::new(boot_buffer.kernel, kernel).ok()?;
-    Some((&boot_buffer.ramdisk[..ramdisk], &boot_buffer.fdt[..fdt], kernel, unused))
+    Some((
+        LoadedImages {
+            ramdisk: &boot_buffer.ramdisk[..ramdisk],
+            fdt: &boot_buffer.fdt[..fdt],
+            kernel,
+            pvmfw_loaded,
+        },
+        unused,
+    ))
 }
 
 /// Contains result data returned by GBL Fastboot.
@@ -1752,12 +1762,12 @@ where
         let mut ramboot_ops =
             RambootOps { ops: gbl_ops, ram_partitions: &[(boot_part.as_str(), img)] };
         let boot_buffer = self.data.boot_buffer.as_borrowed();
-        let (ramdisk, fdt, kernel) =
-            android_load_verify_fixup(&mut ramboot_ops, slot, false, boot_buffer)?;
+        let loaded = android_load_verify_fixup(&mut ramboot_ops, slot, false, boot_buffer)?;
         self.result.loaded_image_info = LoadedImageInfo::Android {
-            ramdisk: ramdisk.len(),
-            fdt: fdt.len(),
-            kernel: kernel.attributes().raw_size,
+            ramdisk: loaded.ramdisk.len(),
+            fdt: loaded.fdt.len(),
+            kernel: loaded.kernel.attributes().raw_size,
+            pvmfw_loaded: loaded.pvmfw_loaded,
         };
         resp.send_formatted_info(|f| match slot {
             Some(s) => write!(f, "Boot image as Android slot {}", s.suffix.as_char()),
@@ -2691,6 +2701,9 @@ where
         );
         if !matches!(res, Ok(CommandExecType::DefaultImpl)) {
             self.state.current_download_crc = None;
+            // Clear any previously staged GBL data (from `oem gbl-stage`) so it does not shadow
+            // vendor data staged by a subsequent custom command during `fastboot get_staged`.
+            self.state.stage_data_type = None;
         }
         let res = res?;
         if matches!(res, CommandExecType::CustomImpl)
@@ -7578,7 +7591,7 @@ pub(crate) mod test {
         idx: u8,
         suffix: char,
         boot_buffer: &mut TestBootBuffer,
-    ) -> (&[u8], &[u8], LoadedKernel<'_>, &mut [u8]) {
+    ) -> (LoadedImages<'_>, &mut [u8]) {
         let mut storage = FakeGblOpsStorage::default();
         let vbmeta = CString::new(format!("vbmeta_{suffix}")).unwrap();
         let vbmeta_img = read_test_data(format!("android/vbmeta_v2_{suffix}.img"));
@@ -7621,15 +7634,15 @@ pub(crate) mod test {
     #[test]
     fn test_fastboot_boot_slot_a() {
         let mut boot_buffer = TestBootBuffer::new();
-        let (ramdisk, _, kernel, _) = test_fastboot_boot_slot(0, 'a', &mut boot_buffer);
-        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
+        let (loaded, _) = test_fastboot_boot_slot(0, 'a', &mut boot_buffer);
+        checks_loaded_v2_slot_a_unlocked_mode(loaded.ramdisk, loaded.kernel.raw());
     }
 
     #[test]
     fn test_fastboot_boot_slot_b() {
         let mut boot_buffer = TestBootBuffer::new();
-        let (ramdisk, _, kernel, _) = test_fastboot_boot_slot(1, 'b', &mut boot_buffer);
-        checks_loaded_v2_slot_b_unlocked_mode(ramdisk, kernel.raw());
+        let (loaded, _) = test_fastboot_boot_slot(1, 'b', &mut boot_buffer);
+        checks_loaded_v2_slot_b_unlocked_mode(loaded.ramdisk, loaded.kernel.raw());
     }
 
     #[test]
@@ -7699,10 +7712,9 @@ pub(crate) mod test {
             listener.dump_transport_out_queue()
         );
 
-        let (ramdisk, _, kernel, _) =
-            split_loaded_android(res.loaded_image_info, boot_buffer.get()).unwrap();
-        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
-        assert!(ramdisk.starts_with(
+        let (loaded, _) = split_loaded_android(res.loaded_image_info, boot_buffer.get()).unwrap();
+        assert_eq!(loaded.kernel.raw(), read_test_data("android/kernel_a.img"));
+        assert!(loaded.ramdisk.starts_with(
             &[
                 read_test_data("android/vendor_ramdisk_a.img"),
                 read_test_data("android/vendor_kernel_a.img"),
@@ -8857,6 +8869,62 @@ pub(crate) mod test {
                 b"FAILToo many arguments",
                 b"FAILInvalid block index",
                 b"FAILBlock device is not for GPT",
+                b"OKAY",
+            ]),
+            "\nActual Transport output:\n{}",
+            listener.dump_transport_out_queue()
+        );
+    }
+
+    #[test]
+    fn test_fastboot_command_exec_clears_stage_data_type() {
+        let storage = FakeGblOpsStorage::default();
+        let buffers = vec![Some(vec![0u8; KiB!(1)]); 1];
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        gbl_ops.avb_device_status.is_unlocked = true;
+
+        let vendor_data = b"vendor_staged_data";
+        let mut data: &[u8] = vendor_data;
+        let mut get_staged_handler = |out: &mut [u8]| {
+            let to_read = min(out.len(), data.len());
+            out[..to_read].clone_from_slice(&data[..to_read]);
+            data = &data[to_read..];
+            Ok((to_read, data.len()))
+        };
+        gbl_ops.get_staged_handler = Some(&mut get_staged_handler);
+
+        let mut cmd_exec_handler =
+            |cmd: Vec<String>, _: &mut [u8], _: usize| match cmd.join(":").as_str() {
+                "flash:custom_stage" => Ok(CommandExecType::CustomImpl),
+                _ => Ok(CommandExecType::DefaultImpl),
+            };
+        gbl_ops.fastboot_command_exec_handler = Some(&mut cmd_exec_handler);
+
+        let listener: SharedTestListener = Default::default();
+        let (transports, tcp) = (&mut [&listener], &listener);
+        // Stage GBL trace data first, then run a custom command before upload.
+        listener.add_transport_input(b"oem gbl-stage trace");
+        listener.add_transport_input(b"flash:custom_stage");
+        listener.add_transport_input(b"upload");
+        listener.add_transport_input(b"continue");
+
+        block_on(run_gbl_fastboot_stack::<2>(
+            &mut gbl_ops,
+            buffers,
+            transports,
+            Some(tcp),
+            Default::default(),
+        ));
+
+        assert_eq!(
+            listener.transport_out_queue(),
+            make_expected_transport_out(&[
+                b"OKAY",
+                b"OKAY",
+                format!("INFOUploading {} bytes...", vendor_data.len()).as_bytes(),
+                format!("DATA{:08x}", vendor_data.len()).as_bytes(),
+                vendor_data,
+                b"OKAY",
                 b"OKAY",
             ]),
             "\nActual Transport output:\n{}",
@@ -11657,9 +11725,9 @@ pub(crate) mod test {
         );
         assert_eq!(out.back().map(Vec::as_slice), Some(b"OKAY".as_slice()));
 
-        let (ramdisk, _, kernel, _) =
+        let (loaded, _) =
             split_loaded_android(result.loaded_image_info, boot_buffer.get()).unwrap();
-        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
+        checks_loaded_v2_slot_a_unlocked_mode(loaded.ramdisk, loaded.kernel.raw());
 
         // Confirm both background writes landed on disk before `boot` completed.
         assert_eq!(
@@ -11925,9 +11993,9 @@ pub(crate) mod test {
                 b"boot",
             ],
         );
-        let (ramdisk, _, kernel, _) =
+        let (loaded, _) =
             split_loaded_android(result.loaded_image_info, boot_buffer.get()).unwrap();
-        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
+        checks_loaded_v2_slot_a_unlocked_mode(loaded.ramdisk, loaded.kernel.raw());
         assert_eq!(
             read_gpt_partition(&storage, "part_b", KiB!(16)).as_slice(),
             [0xdeadbeefu32; KiB!(16) / size_of::<u32>()].as_bytes()

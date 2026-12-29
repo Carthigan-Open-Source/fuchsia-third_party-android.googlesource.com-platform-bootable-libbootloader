@@ -21,15 +21,15 @@ use crate::{
         split_loaded_android, AsyncTaskState, GblFastbootEntry, LoadedImageInfo,
     },
     gbl_avb::{
-        ops::query_partition_buffer, ArrayMaxSpecializedParts, LoadPartition, SpecializedPartition,
-        Verification,
+        ops::{query_partition_buffer, GblAvbOps},
+        ArrayMaxSpecializedParts, LoadPartition, SpecializedPartition, Verification,
     },
     gbl_println,
     metrics::{FirmwareVersionMetrics, GblMetrics, GblTime},
     misc::{read_bootloader_message_to, write_bootloader_message},
-    ops::{BootBufferType, OneShotBootMode, RebootMode},
+    ops::{BootBufferType, LoadedOsAction, OneShotBootMode, RebootMode},
     slots::{slotted_part, Slot},
-    GblOps, Result,
+    GblOps, IntegrationError, Result,
 };
 use arrayvec::ArrayVec;
 use bootparams::{bootconfig::BootConfigBuilder, entry::CommandlineParser};
@@ -37,7 +37,7 @@ use core::{ffi::CStr, fmt::Write, ops::Range};
 use fdt::Fdt;
 use libbuild_number::{format_build_fingerprint, format_build_vcs_info, BUILD_NUMBER, VERSION};
 use liberror::Error;
-use libgblutils::shared::Shared;
+use libgblutils::{shared::Shared, ZeroizeGuard};
 use misc::AndroidBootMode;
 
 mod avf;
@@ -88,14 +88,12 @@ pub const STANDARD_PARTITIONS: &[LoadPartition] = &[
 const VBMETA_PARTITIONS: [&str; 3] = ["vbmeta", "vbmeta_system", "vbmeta_vendor"];
 
 /// Loads Android images from the given slot on disk and fixes up bootconfig, commandline, and FDT.
-///
-/// On success, returns a tuple of (ramdisk, fdt, kernel).
 pub fn android_load_verify_fixup<'a, 'b>(
     ops: &mut impl GblOps<'b>,
     slot: Option<Slot>,
     is_recovery: bool,
     boot_buffer: BootBuffer<'a>,
-) -> Result<(&'a [u8], &'a [u8], LoadedKernel<'a>)> {
+) -> Result<LoadedImages<'a>> {
     let BootBuffer { mut boot_items, kernel, ramdisk, fdt: fdt_load } = boot_buffer;
     let scratch = boot_items.split_unused();
 
@@ -358,7 +356,12 @@ pub fn android_load_verify_fixup<'a, 'b>(
     // Finalizes FDT with ramdisk address.
     let fdt_sz = finalize_dt(ops, fdt_load, &ramdisk[..ramdisk_len])?;
 
-    Ok((&ramdisk[..ramdisk_len], &fdt_load[..fdt_sz], kernel))
+    Ok(LoadedImages {
+        ramdisk: &ramdisk[..ramdisk_len],
+        fdt: &fdt_load[..fdt_sz],
+        kernel,
+        pvmfw_loaded: avf_enabled,
+    })
 }
 
 /// Add gbl properties to be exported to android boot properties.
@@ -619,10 +622,15 @@ pub(crate) fn get_boot_slot<'a>(ops: &mut impl GblOps<'a>) -> Result<Option<Slot
 }
 
 /// Contains loaded, verified and fixed-up images.
-pub(crate) struct LoadedImages<'a> {
-    pub(crate) ramdisk: &'a [u8],
-    pub(crate) fdt: &'a [u8],
-    pub(crate) kernel: LoadedKernel<'a>,
+pub struct LoadedImages<'a> {
+    /// Loaded ramdisk slice.
+    pub ramdisk: &'a [u8],
+    /// Loaded and fixed-up FDT slice.
+    pub fdt: &'a [u8],
+    /// Loaded kernel image.
+    pub kernel: LoadedKernel<'a>,
+    /// Whether GBL populated `BootBufferType::PvmfwData`.
+    pub pvmfw_loaded: bool,
 }
 
 /// Contains various boot buffers
@@ -687,6 +695,49 @@ fn paused_fastboot_continue_should_reboot() -> bool {
     // In dev, allow booting since an automated test flow may want to pause in fastboot to
     // check expected device state but still want to continue to test that OS boot works as well.
     cfg!(not(feature = "gbl_dev"))
+}
+
+/// Zeroizes `buf` immediately (including data cache flush on `aarch64`).
+fn zeroize_buffer(buf: &mut [u8]) {
+    drop(ZeroizeGuard::new(buf));
+}
+
+/// Runs post-load fastboot to inspect loaded images or load failure state.
+///
+/// When `reboot_on_exit` is `true`, the loaded OS will not be booted: `BootBufferType::PvmfwData`
+/// (if populated by GBL) is zeroized before entering fastboot, and the device unconditionally
+/// reboots on exit. When `reboot_on_exit` is `false` (dev-only GBL-initiated pause), `PvmfwData`
+/// is preserved so `fastboot continue` can still boot the loaded OS.
+fn run_post_load_fastboot<'a, 'b, G: GblOps<'a>>(
+    ops: &mut G,
+    boot_buffer: BootBuffer<'b>,
+    load_result: core::result::Result<LoadedImages<'b>, &'b IntegrationError>,
+    reboot_on_exit: bool,
+    mut run_fastboot: impl FnMut(GblFastbootEntry<'_, G>),
+) -> Result<()> {
+    if reboot_on_exit && matches!(load_result, Ok(LoadedImages { pvmfw_loaded: true, .. })) {
+        let mut pvmfw_buffer = ops.get_boot_buffer(BootBufferType::PvmfwData)?;
+        zeroize_buffer(&mut pvmfw_buffer);
+    }
+    let result = &mut Default::default();
+    let load_result = Some(load_result.inspect_err(|e| gbl_println!(ops, "Load failed: {e}")));
+    gbl_println!(ops, "Pausing in fastboot...");
+    // Disable tracing for post-load fastboot as it is for debug/test only and not part of
+    // normal functional flow.
+    let _guard = trace::TraceGuard::new(false);
+    let async_task_state = Shared::from(AsyncTaskState::default());
+    run_fastboot(GblFastbootEntry {
+        ops,
+        boot_buffer,
+        result,
+        load_result,
+        async_task_state: &async_task_state,
+    });
+    if reboot_on_exit {
+        gbl_println!(ops, "Leaving post-load fastboot. Rebooting...");
+        match ops.reboot(RebootMode::Normal, false)? {}
+    }
+    Ok(())
 }
 
 /// Runs full Android bootloader bootflow before kernel handoff.
@@ -792,10 +843,11 @@ pub fn android_main<'a, 'b, G: GblOps<'a>>(
                 || matches!(one_shot_boot_mode, Some(OneShotBootMode::Recovery));
             slot_res.and_then(|slot| {
                 android_load_verify_fixup(ops, slot, is_recovery, boot_buffer.as_borrowed()).map(
-                    |(ramdisk, fdt, kernel)| LoadedImageInfo::Android {
-                        ramdisk: ramdisk.len(),
-                        fdt: fdt.len(),
-                        kernel: kernel.attributes().raw_size,
+                    |loaded| LoadedImageInfo::Android {
+                        ramdisk: loaded.ramdisk.len(),
+                        fdt: loaded.fdt.len(),
+                        kernel: loaded.kernel.attributes().raw_size,
+                        pvmfw_loaded: loaded.pvmfw_loaded,
                     },
                 )
             })
@@ -803,49 +855,61 @@ pub fn android_main<'a, 'b, G: GblOps<'a>>(
     };
 
     if result.pause_in_fastboot || ops.one_shot_pause_fastboot_after_load() {
-        let result = &mut Default::default();
         // Some fastboot functions require a general load buffer as scratch. Image buffers are
         // only available if load fails, otherwise they hold the loaded images.
         let (load_res, boot_buffer) = match load_res.as_ref() {
             Ok(v) => {
-                let (ramdisk, fdt, kernel, unused) =
+                let (loaded, unused) =
                     split_loaded_android(v.clone(), boot_buffer.as_borrowed()).unwrap();
-                (Ok(LoadedImages { ramdisk, fdt, kernel }), unused.into())
+                (Ok(loaded), unused.into())
             }
             Err(e) => (Err(e), boot_buffer.as_borrowed()),
         };
-        let load_result = Some(load_res.inspect_err(|e| gbl_println!(ops, "Load failed: {e}")));
-        gbl_println!(ops, "Pausing in fastboot...");
-        // Disable tracing for post-load fastboot as it is for debug/test only and not part of
-        // normal functional flow.
-        let _guard = trace::TraceGuard::new(false);
-        let async_task_state = Shared::from(AsyncTaskState::default());
-        run_fastboot(GblFastbootEntry {
+        run_post_load_fastboot(
             ops,
             boot_buffer,
-            result,
-            load_result,
-            async_task_state: &async_task_state,
-        });
-        if paused_fastboot_continue_should_reboot() {
-            gbl_println!(ops, "Device state may have changed. Rebooting...");
-            ops.reboot(RebootMode::Normal, false)?;
-        }
+            load_res,
+            paused_fastboot_continue_should_reboot(),
+            &mut run_fastboot,
+        )?;
     }
 
-    let (ramdisk, fdt, kernel, unused) = split_loaded_android(load_res?, boot_buffer).unwrap();
+    let load_res = load_res?;
+    let (loaded, unused) = split_loaded_android(load_res, boot_buffer).unwrap();
 
     // Note: handle_loaded_os must be the last call in the boot flow, as the implementation
     // may take over control flow with firmware-specific HLOS handoff, so never return back.
-    match ops.handle_loaded_os(kernel.raw(), ramdisk, fdt) {
+    match ops.handle_loaded_os(loaded.kernel.raw(), loaded.ramdisk, loaded.fdt) {
         // Loaded OS handling is optional.
-        Ok(_) | Err(Error::Unsupported) => {}
+        Ok(LoadedOsAction::ContinueBoot) | Err(Error::Unsupported) => {}
         #[cfg(feature = "gbl_dev")]
         Err(Error::NotFound) => {}
+        Ok(LoadedOsAction::PauseInFastboot) => {
+            // Firmware-triggered post-load fastboot is only permitted on unlocked devices.
+            // On locked devices (or if lock state cannot be determined), treat EFI_ABORTED as a
+            // boot failure, matching protocol revisions prior to 1.1.
+            let is_unlocked =
+                match GblAvbOps::new(ops, None, &mut [], false).avb_read_device_status() {
+                    Ok(status) => status.is_unlocked,
+                    Err(e) => {
+                        gbl_println!(ops, "Failed to read device lock state: {e}");
+                        false
+                    }
+                };
+            if !is_unlocked {
+                gbl_println!(ops, "Ignoring firmware post-load fastboot request on locked device.");
+                return Err(Error::Aborted.into());
+            }
+            gbl_println!(ops, "Firmware requested post-load fastboot pause...");
+            // Always reboot after firmware aborts OS handoff (in both dev and prod builds):
+            // firmware blocked the boot and may have mutated or invalidated boot/security state.
+            run_post_load_fastboot(ops, unused.into(), Ok(loaded), true, &mut run_fastboot)?;
+            unreachable!("run_post_load_fastboot with reboot_on_exit=true always reboots");
+        }
         Err(e) => return Err(e.into()),
     }
 
-    Ok((ramdisk, fdt, kernel, unused))
+    Ok((loaded.ramdisk, loaded.fdt, loaded.kernel, unused))
 }
 
 #[cfg(test)]
@@ -1364,7 +1428,7 @@ pub(crate) mod tests {
         let ramdisk_addr = boot_buffer.ramdisk.as_ptr();
         let fdt_addr = boot_buffer.fdt.as_ptr();
         let kernel_addr = boot_buffer.kernel.as_ptr();
-        let (ramdisk, fdt, kernel) =
+        let LoadedImages { ramdisk, fdt, kernel, .. } =
             android_load_verify_fixup(&mut ops, Some(slot), false, boot_buffer).unwrap();
         assert_eq!(kernel.raw(), expected.images.kernel);
         check_ramdisk(ramdisk, expected.images.ramdisk, expected.bootconfig);
@@ -2291,7 +2355,7 @@ pub(crate) mod tests {
         ops.sync_partition_buffer_handler = Some(&mut sync_partition_buffer_handler);
 
         let mut buffers = TestBootBuffer::new();
-        let (ramdisk, fdt, kernel) =
+        let LoadedImages { ramdisk, fdt, kernel, .. } =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
 
         let expected_bootconfig = make_expected_bootconfig(
@@ -2379,9 +2443,9 @@ pub(crate) mod tests {
         let mut ops = default_test_gbl_ops(&storage).unlocked();
         ops.get_partition_buffer_handler = Some(&get_partition_buffer_handler);
         let mut buffers = TestBootBuffer::new();
-        let (_, _, kernel) =
+        let loaded =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
-        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
+        assert_eq!(loaded.kernel.raw(), read_test_data("android/kernel_a.img"));
     }
 
     #[test]
@@ -2410,9 +2474,9 @@ pub(crate) mod tests {
         ops.get_partition_buffer_handler = Some(&get_partition_buffer_handler);
         ops.avb_handle_verification_result = Some(&mut handler);
         let mut buffers = TestBootBuffer::new();
-        let (_, _, kernel) =
+        let loaded =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
-        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
+        assert_eq!(loaded.kernel.raw(), read_test_data("android/kernel_a.img"));
     }
 
     #[test]
@@ -2452,9 +2516,9 @@ pub(crate) mod tests {
         ops.avb_handle_verification_result = Some(&mut handle_res);
 
         let mut buffers = TestBootBuffer::new();
-        let (_, _, kernel) =
+        let loaded =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
-        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
+        assert_eq!(loaded.kernel.raw(), read_test_data("android/kernel_a.img"));
         assert!(queried.borrow().iter().any(|p| p == "vbmeta"));
         assert_eq!(reported_partitions, ["boot"]);
     }
@@ -2560,7 +2624,7 @@ pub(crate) mod tests {
 
         let mut ops = default_test_gbl_ops(&storage);
         let mut buffers = TestBootBuffer::new();
-        let (ramdisk, _, kernel) =
+        let LoadedImages { ramdisk, kernel, .. } =
             android_load_verify_fixup(&mut ops, Some(slot('a')), true, buffers.get()).unwrap();
         checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel.raw())
     }
@@ -2624,8 +2688,9 @@ pub(crate) mod tests {
         ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
         ops.get_boot_buffer_handler = Some(&get_boot_buffer_handler);
         let mut buffers = TestBootBuffer::new();
-        let (ramdisk, fdt, _) =
+        let LoadedImages { ramdisk, fdt, pvmfw_loaded, .. } =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
+        assert!(pvmfw_loaded);
 
         let bootconfig = extract_bootconfig(ramdisk).unwrap();
         bootconfig.find(&format!("{PROTECTED_PROP}=1")).unwrap();
@@ -2677,7 +2742,9 @@ pub(crate) mod tests {
         ops.avf_is_supported = avf_is_supported;
         ops.get_boot_buffer_handler = Some(&get_boot_buffer_handler);
         let mut buffers = TestBootBuffer::new();
-        android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
+        let loaded =
+            android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
+        assert!(!loaded.pvmfw_loaded);
     }
 
     #[test]
@@ -3541,6 +3608,294 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_android_main_handle_loaded_os_pause_in_fastboot_locked() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"boot_a", read_test_data("android/boot_v2_a.img"));
+        storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
+        storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
+
+        let mut calls = 0usize;
+        let mut handle_loaded_os = |kernel: &[u8], ramdisk: &[u8], fdt: &[u8]| {
+            calls += 1;
+            checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel);
+            assert!(fdt::Fdt::new(fdt).is_ok());
+            Ok(LoadedOsAction::PauseInFastboot)
+        };
+        let mut fastboot_calls = 0usize;
+
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.avb_device_status.is_unlocked = false;
+        ops.handle_loaded_os_handler = Some(&mut handle_loaded_os);
+
+        let mut buffers = TestBootBuffer::new();
+        let res = android_main(&mut ops, buffers.get(), |_| {
+            fastboot_calls += 1;
+        });
+
+        // On locked devices, EFI_ABORTED must be treated as a boot failure without entering
+        // post-load fastboot (matching protocol revisions prior to 1.1).
+        assert_eq!(fastboot_calls, 0);
+        assert_eq!(res.unwrap_err(), Error::Aborted.into());
+        assert_eq!(ops.last_reboot_mode, None);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn test_android_main_handle_loaded_os_pause_in_fastboot_lock_status_error() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"boot_a", read_test_data("android/boot_v2_a.img"));
+        storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
+        storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
+
+        let fail_lock_status = core::cell::Cell::new(false);
+        let mut handle_loaded_os = |_: &[u8], _: &[u8], _: &[u8]| {
+            fail_lock_status.set(true);
+            Ok(LoadedOsAction::PauseInFastboot)
+        };
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.avb_device_status.is_unlocked = true;
+        let unlocked_status = ops.avb_device_status.0.clone();
+        let mut avb_read_device_status_handler = || {
+            if fail_lock_status.get() {
+                Err(avb::IoError::Io)
+            } else {
+                unlocked_status.clone()
+            }
+        };
+        ops.avb_read_device_status_handler = Some(&mut avb_read_device_status_handler);
+        ops.handle_loaded_os_handler = Some(&mut handle_loaded_os);
+
+        let mut fastboot_calls = 0usize;
+        let mut buffers = TestBootBuffer::new();
+        let res = android_main(&mut ops, buffers.get(), |_| {
+            fastboot_calls += 1;
+        });
+
+        // Indeterminate lock state must fail closed, log the error, and treat EFI_ABORTED as a
+        // boot failure.
+        assert_eq!(fastboot_calls, 0);
+        assert_eq!(res.unwrap_err(), Error::Aborted.into());
+        assert_eq!(ops.last_reboot_mode, None);
+        assert!(ops.console_logs.contains("Failed to read device lock state:"));
+    }
+
+    #[test]
+    fn test_android_main_handle_loaded_os_pause_in_fastboot_unlocked() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"boot_a", read_test_data("android/boot_v2_a.img"));
+        storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
+        storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
+
+        let mut calls = 0usize;
+        let mut handle_loaded_os = |kernel: &[u8], ramdisk: &[u8], fdt: &[u8]| {
+            calls += 1;
+            assert_eq!(kernel, read_test_data("android/kernel_a.img"));
+            extract_bootconfig(ramdisk)
+                .unwrap()
+                .find("androidboot.vbmeta.device_state=unlocked")
+                .unwrap();
+            assert!(fdt::Fdt::new(fdt).is_ok());
+            Ok(LoadedOsAction::PauseInFastboot)
+        };
+        let mut staged: &[u8] = b"firmware-staged-diagnostic";
+        let mut get_staged = |out: &mut [u8]| {
+            let to_read = core::cmp::min(out.len(), staged.len());
+            out[..to_read].copy_from_slice(&staged[..to_read]);
+            staged = &staged[to_read..];
+            Ok((to_read, staged.len()))
+        };
+
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.avb_device_status.is_unlocked = true;
+        ops.handle_loaded_os_handler = Some(&mut handle_loaded_os);
+        ops.get_staged_handler = Some(&mut get_staged);
+
+        let listener: SharedTestListener = Default::default();
+        let boot_img = read_test_data("android/boot_v2_a.img");
+        listener.add_transport_input(b"upload");
+        listener.add_transport_input(b"oem gbl-stage fdt");
+        listener.add_transport_input(b"upload");
+        listener.add_transport_input(format!("download:{:#x}", boot_img.len()).as_bytes());
+        listener.add_transport_input(&boot_img);
+        listener.add_transport_input(b"boot");
+        listener.add_transport_input(b"continue");
+
+        let mut buffers = TestBootBuffer::new();
+        let res = android_main(&mut ops, buffers.get(), |fb| {
+            fb.run_n::<2>(&mut vec![0u8; 256 * 1024], &mut [&listener], Some(&listener));
+        });
+
+        // Must always reboot on exit from firmware-triggered post-load fastboot (both dev & prod).
+        assert_eq!(res.unwrap_err(), Error::Aborted.into());
+        assert_eq!(ops.last_reboot_mode, Some(RebootMode::Normal));
+        assert!(!ops.last_reboot_one_shot);
+        assert_eq!(calls, 1);
+
+        let out = listener.transport_out_queue();
+        assert_eq!(out[0], b"INFOUploading 26 bytes...");
+        assert_eq!(out[1], b"DATA0000001a");
+        assert_eq!(out[2], b"firmware-staged-diagnostic");
+        assert_eq!(out[3], b"OKAY");
+        assert_eq!(out[4], b"OKAY");
+        assert!(out[5].starts_with(b"DATA"));
+        let uploaded_fdt = fdt::Fdt::new(&out[6]).unwrap();
+        uploaded_fdt.get_property("/chosen", c"linux,initrd-start").unwrap();
+        assert_eq!(out[7], b"OKAY");
+        assert_eq!(out[8], b"DATA00004000");
+        assert_eq!(out[9], b"OKAY");
+        assert_eq!(out[10], b"FAILNot supported after images are loaded");
+        assert_eq!(out[11], b"OKAY");
+    }
+
+    #[test]
+    fn test_android_main_handle_loaded_os_pause_in_fastboot_zeroizes_pvmfw() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"boot_a", read_test_data("android/boot_v2_a.img"));
+        storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_disabled.img"));
+        storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
+        let (pvmfw_part, _) = dummy_pvmfw_partition(TEST_PVMFW_FILL_VALUE, TEST_PVMFW_FILL_COUNT);
+        storage.add_raw_device(c"pvmfw_a", pvmfw_part);
+
+        let pvmfw_data = RefCell::new(AlignedBuffer::new(KiB!(32), PVMFW_DATA_ALIGNMENT));
+        let get_boot_buffer_handler = |ty: BootBufferType| {
+            assert_eq!(ty, BootBufferType::PvmfwData);
+            Ok(into_refmut_bytes(pvmfw_data.borrow_mut()))
+        };
+
+        let mut handle_loaded_os = |_: &[u8], _: &[u8], _: &[u8]| {
+            // Confirm GBL populated PvmfwData before calling HandleLoadedOs().
+            assert!(pvmfw_data.borrow().iter().any(|&b| b != 0));
+            Ok(LoadedOsAction::PauseInFastboot)
+        };
+
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.avb_ops.rollbacks = HashMap::from([(0, Ok(0))]);
+        ops.avf_is_supported = true;
+        ops.avb_device_status.is_unlocked = true;
+        ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
+        ops.get_boot_buffer_handler = Some(&get_boot_buffer_handler);
+        ops.handle_loaded_os_handler = Some(&mut handle_loaded_os);
+
+        let mut fastboot_calls = 0usize;
+        let mut buffers = TestBootBuffer::new();
+        let res = android_main(&mut ops, buffers.get(), |_| {
+            fastboot_calls += 1;
+            // GBL must zeroize PvmfwData before entering post-load Fastboot.
+            assert!(pvmfw_data.borrow().iter().all(|&b| b == 0));
+        });
+
+        assert_eq!(fastboot_calls, 1);
+        assert_eq!(res.unwrap_err(), Error::Aborted.into());
+        assert_eq!(ops.last_reboot_mode, Some(RebootMode::Normal));
+        assert!(!ops.last_reboot_one_shot);
+    }
+
+    #[test]
+    fn test_android_main_post_load_fastboot_pvmfw_zeroize_policy() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"boot_a", read_test_data("android/boot_v2_a.img"));
+        storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_disabled.img"));
+        storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
+        let (pvmfw_part, _) = dummy_pvmfw_partition(TEST_PVMFW_FILL_VALUE, TEST_PVMFW_FILL_COUNT);
+        storage.add_raw_device(c"pvmfw_a", pvmfw_part);
+
+        let pvmfw_data = RefCell::new(AlignedBuffer::new(KiB!(32), PVMFW_DATA_ALIGNMENT));
+        let get_boot_buffer_handler = |ty: BootBufferType| {
+            assert_eq!(ty, BootBufferType::PvmfwData);
+            Ok(into_refmut_bytes(pvmfw_data.borrow_mut()))
+        };
+
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.one_shot_boot_mode = Some(OneShotBootMode::Bootloader);
+        ops.avb_ops.rollbacks = HashMap::from([(0, Ok(0))]);
+        ops.avf_is_supported = true;
+        ops.avb_device_status.is_unlocked = true;
+        ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
+        ops.get_boot_buffer_handler = Some(&get_boot_buffer_handler);
+
+        let listener: SharedTestListener = Default::default();
+        listener.add_transport_input(b"oem gbl-pause-fastboot-after-load");
+        listener.add_transport_input(b"continue");
+        listener.add_transport_input(b"continue");
+
+        let mut fastboot_calls = 0usize;
+        let mut buffers = TestBootBuffer::new();
+        let res = android_main(&mut ops, buffers.get(), |fb| {
+            fastboot_calls += 1;
+            if fastboot_calls == 2 {
+                // On prod, GBL-initiated post-load fastboot always reboots so PvmfwData is
+                // zeroized before entering fastboot. On dev, `fastboot continue` resumes boot so
+                // PvmfwData must be preserved.
+                if cfg!(feature = "gbl_dev") {
+                    assert!(pvmfw_data.borrow().iter().any(|&b| b != 0));
+                } else {
+                    assert!(pvmfw_data.borrow().iter().all(|&b| b == 0));
+                }
+            }
+            fb.run_n::<2>(&mut vec![0u8; 256 * 1024], &mut [&listener], Some(&listener));
+        });
+
+        assert_eq!(fastboot_calls, 2);
+        if cfg!(feature = "gbl_dev") {
+            assert!(res.is_ok());
+            assert_eq!(ops.last_reboot_mode, None);
+        } else {
+            assert_eq!(res.unwrap_err(), Error::Aborted.into());
+            assert_eq!(ops.last_reboot_mode, Some(RebootMode::Normal));
+        }
+    }
+
+    #[test]
+    fn test_android_main_handle_loaded_os_pause_in_fastboot_no_transport_reboots() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"boot_a", read_test_data("android/boot_v2_a.img"));
+        storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
+        storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
+
+        let mut handle_loaded_os =
+            |_: &[u8], _: &[u8], _: &[u8]| Ok(LoadedOsAction::PauseInFastboot);
+        let mut fastboot_calls = 0usize;
+
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.avb_device_status.is_unlocked = true;
+        ops.handle_loaded_os_handler = Some(&mut handle_loaded_os);
+
+        let mut buffers = TestBootBuffer::new();
+        let res = android_main(&mut ops, buffers.get(), |_| {
+            fastboot_calls += 1;
+        });
+
+        assert_eq!(fastboot_calls, 1);
+        assert_eq!(res.unwrap_err(), Error::Aborted.into());
+        assert_eq!(ops.last_reboot_mode, Some(RebootMode::Normal));
+        assert!(!ops.last_reboot_one_shot);
+    }
+
+    #[test]
+    fn test_android_main_handle_loaded_os_aborted_error_skips_fastboot() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"boot_a", read_test_data("android/boot_v2_a.img"));
+        storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
+        storage.add_raw_device(c"misc", vec![0u8; 4 * 1024 * 1024]);
+
+        let mut handle_loaded_os = |_: &[u8], _: &[u8], _: &[u8]| Err(Error::Aborted);
+        let mut fastboot_calls = 0usize;
+
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.avb_device_status.is_unlocked = true;
+        ops.handle_loaded_os_handler = Some(&mut handle_loaded_os);
+
+        let mut buffers = TestBootBuffer::new();
+        let res = android_main(&mut ops, buffers.get(), |_| {
+            fastboot_calls += 1;
+        });
+
+        assert_eq!(fastboot_calls, 0);
+        assert_eq!(res.unwrap_err(), Error::Aborted.into());
+        assert_eq!(ops.last_reboot_mode, None);
+    }
+
+    #[test]
     fn test_android_main_fastboot_boot_post_load_fastboot() {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_v2_a.img"));
@@ -3752,10 +4107,10 @@ androidboot.gbl.perf.io.boot=300
         ops.metrics = Some(RefCell::new(GblMetrics::new(Some(ENTRY_TICK))));
 
         let mut buffers = TestBootBuffer::new();
-        let (ramdisk, _, _) =
+        let loaded =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
 
-        let bootconfig = extract_bootconfig(ramdisk).unwrap();
+        let bootconfig = extract_bootconfig(loaded.ramdisk).unwrap();
         let perf = parse_perf_metrics(bootconfig);
 
         assert!(
