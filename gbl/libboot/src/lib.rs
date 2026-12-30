@@ -26,6 +26,7 @@ pub mod x86;
 mod x86_bootparam;
 
 mod kernel;
+pub mod pe;
 
 #[cfg(target_arch = "aarch64")]
 pub use kernel::{parse_aarch64, Aarch64Attributes};
